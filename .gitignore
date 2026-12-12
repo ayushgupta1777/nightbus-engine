@@ -143,3 +143,6 @@ config/*.json
 # Environment Variables & Secrets
 # .env
 # .env.*
+
+*.env.txt
+hostinger.env.txt
