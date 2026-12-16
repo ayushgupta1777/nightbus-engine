@@ -14,7 +14,8 @@ const passengerSchema = new mongoose.Schema({
     enum: ['aadhar', 'pan', 'passport', 'voter_id', 'driving_license'],
     default: 'aadhar'
   },
-  idProofNumber: String
+  idProofNumber: String,
+  seatNumber: String
 }, { _id: false });
 
 const yatraBookingSchema = new mongoose.Schema({
@@ -45,6 +46,10 @@ const yatraBookingSchema = new mongoose.Schema({
     required: true,
     min: 1
   },
+  selectedSeats: {
+    type: [String],
+    default: []
+  },
 
   // Pricing snapshot (at time of booking)
   pricePerPerson: {
@@ -67,9 +72,18 @@ const yatraBookingSchema = new mongoose.Schema({
   // Status
   status: {
     type: String,
-    enum: ['pending', 'confirmed', 'cancelled', 'completed'],
-    default: 'confirmed', // Auto-confirmed after payment
+    enum: ['pending', 'pending_approval', 'confirmed', 'rejected', 'cancelled', 'completed'],
+    default: 'confirmed', // Auto-confirmed unless tour uses confirmationMode: 'manual'
     index: true
+  },
+  confirmationMode: {
+    type: String,
+    enum: ['auto', 'manual'],
+    default: 'auto'
+  },
+  cancellationPolicyId: {
+    type: String,
+    default: 'pol_pilgrim_easy'
   },
 
   // Payment
@@ -80,13 +94,42 @@ const yatraBookingSchema = new mongoose.Schema({
   },
   transactionId: String,
 
-  // Cancellation
+  // Cancellation & Auto-Refund Tracking
   cancellationDate: Date,
   cancellationReason: String,
   refundAmount: {
     type: Number,
     default: 0
   },
+  cancellationFee: {
+    type: Number,
+    default: 0
+  },
+  refundPercent: {
+    type: Number,
+    default: 0
+  },
+  cancelledPolicyName: String,
+  partialRefundAmount: {
+    type: Number,
+    default: 0
+  },
+  partialCancellations: {
+    type: [{
+      count: Number,
+      cancelledMembers: [String],
+      cancelledSeats: [String],
+      refundAmount: Number,
+      cancellationFee: Number,
+      refundPercent: Number,
+      reason: String,
+      cancelledAt: Date
+    }],
+    default: []
+  },
+  approvedAt: Date,
+  rejectedAt: Date,
+  rejectionReason: String,
 
   // Boarding OTP for the Yatra departure
   boardingOtp: {

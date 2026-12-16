@@ -64,11 +64,21 @@ const yatraPackageSchema = new mongoose.Schema({
     time: String // "05:00 AM"
   },
   pickupPoints: {
-    type: [{
-      address: { type: String, required: true },
-      time: { type: String, required: true }
-    }],
+    type: [mongoose.Schema.Types.Mixed],
     default: []
+  },
+  dropPoints: {
+    type: [String],
+    default: []
+  },
+  confirmationMode: {
+    type: String,
+    enum: ['auto', 'manual'],
+    default: 'auto'
+  },
+  cancellationPolicyId: {
+    type: String,
+    default: 'pol_pilgrim_easy'
   },
   destinationCity: {
     type: String,

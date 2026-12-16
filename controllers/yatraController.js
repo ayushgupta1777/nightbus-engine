@@ -4,6 +4,9 @@ const YatraBooking = require('../models/YatraBooking');
 const Bus = require('../models/Bus');
 const Wallet = require('../models/Wallet');
 const walletController = require('./walletController');
+const { calculateRefundBreakdown } = require('../utils/cancellationPolicies');
+const { sendNotification } = require('../utils/notifications');
+const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
 
@@ -27,7 +30,7 @@ exports.uploadYatraImages = async (req, res) => {
     }
 
     const filePaths = [];
-    
+
     for (const file of req.files) {
       // file path in the local server uploads dir (Multer will save it there based on config in route)
       const localUrlPath = `/uploads/yatra/${file.filename}`;
@@ -56,7 +59,8 @@ exports.createPackage = async (req, res) => {
       busId, title, description, category, highlights,
       startDate, endDate, departurePoint, destinationCity, itinerary,
       inclusions, exclusions, pricePerPerson, totalSeats,
-      contactPhone, images, pickupPoints
+      contactPhone, images, pickupPoints, dropPoints,
+      confirmationMode, cancellationPolicyId
     } = req.body;
 
     // Validate bus ownership
@@ -84,6 +88,9 @@ exports.createPackage = async (req, res) => {
       endDate,
       departurePoint,
       pickupPoints: pickupPoints || [],
+      dropPoints: dropPoints || [],
+      confirmationMode: confirmationMode === 'manual' ? 'manual' : 'auto',
+      cancellationPolicyId: cancellationPolicyId || 'pol_pilgrim_easy',
       itinerary: itinerary || [],
       inclusions: inclusions || [],
       exclusions: exclusions || [],
@@ -136,8 +143,9 @@ exports.updatePackage = async (req, res) => {
 
     const allowed = [
       'busId', 'title', 'description', 'highlights', 'startDate', 'endDate',
-      'departurePoint', 'pickupPoints', 'destinationCity', 'itinerary', 'inclusions', 'exclusions', 
-      'pricePerPerson', 'totalSeats', 'contactPhone', 'images', 'status', 'category'
+      'departurePoint', 'pickupPoints', 'dropPoints', 'destinationCity', 'itinerary', 'inclusions', 'exclusions',
+      'pricePerPerson', 'totalSeats', 'contactPhone', 'images', 'status', 'category',
+      'confirmationMode', 'cancellationPolicyId'
     ];
 
     allowed.forEach(field => {
@@ -160,11 +168,11 @@ exports.updatePackage = async (req, res) => {
 exports.completeYatra = async (req, res) => {
   try {
     const ownerId = req.user.id;
-    
+
     // 1. Atomic Status Update to prevent double-completion payouts
     const pkg = await YatraPackage.findOneAndUpdate(
-      { 
-        _id: req.params.id, 
+      {
+        _id: req.params.id,
         ownerId,
         status: { $in: ['active', 'full', 'in_progress'] }
       },
@@ -408,10 +416,10 @@ exports.cancelYatraByOwner = async (req, res) => {
       return res.status(400).json({ success: false, message: `Package is already ${pkg.status}` });
     }
 
-    // Find all paid bookings
+    // Find all paid bookings (both confirmed and pending_approval)
     const bookings = await YatraBooking.find({
       packageId: pkg._id,
-      status: 'confirmed',
+      status: { $in: ['confirmed', 'pending_approval'] },
       paymentStatus: 'paid'
     });
 
@@ -421,20 +429,22 @@ exports.cancelYatraByOwner = async (req, res) => {
     // Mass Refund
     for (const booking of bookings) {
       try {
-        await Wallet.atomicCredit(booking.customerId, booking.totalAmount, {
-          transactionId: `REFUND_YTR_CANCEL_${booking._id.toString().slice(-8)}`,
-          source: 'money_added',
-          description: `Refund for cancelled Yatra: ${pkg.title}`
-        });
+          await Wallet.atomicRefund(booking.customerId, booking.totalAmount, {
+            transactionId: `REFUND_YTR_CANCEL_${booking._id.toString().slice(-8)}`,
+          reason: req.body.reason || 'Cancelled by organizer',
+            description: `100% Refund for cancelled Yatra: ${pkg.title}`
+          });
 
-        booking.status = 'cancelled';
-        booking.paymentStatus = 'refunded';
-        booking.cancellationDate = new Date();
-        booking.cancellationReason = req.body.reason || 'Cancelled by organizer';
-        booking.refundAmount = booking.totalAmount;
-        await booking.save();
-        
-        refundedCount++;
+          booking.status = 'cancelled';
+          booking.paymentStatus = 'refunded';
+          booking.cancellationDate = new Date();
+          booking.cancellationReason = req.body.reason || 'Cancelled by organizer';
+          booking.refundAmount = booking.totalAmount;
+          booking.refundPercent = 100;
+          booking.cancellationFee = 0;
+          await booking.save();
+
+          refundedCount++;
         totalRefunded += booking.totalAmount;
       } catch (err) {
         console.error(`Failed to refund booking ${booking._id}:`, err.message);
@@ -497,6 +507,151 @@ exports.getPackageBookings = async (req, res) => {
   }
 };
 
+/**
+ * GET /yatra/owner/bookings
+ * Fetch all Yatra bookings across all packages owned by this operator (for Approval Queue & management)
+ */
+exports.getOwnerAllBookings = async (req, res) => {
+  try {
+    const ownerId = req.user._id || req.user.id;
+    const ownerPackages = await YatraPackage.find({ ownerId }).select('_id title confirmationMode cancellationPolicyId startDate departurePoint');
+    const pkgIds = ownerPackages.map(p => p._id);
+
+    if (pkgIds.length === 0) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const filter = { packageId: { $in: pkgIds } };
+    if (req.query.status) {
+      filter.status = req.query.status;
+    }
+
+    const bookings = await YatraBooking.find(filter)
+      .populate('packageId', 'title startDate endDate departurePoint destinationCity pricePerPerson confirmationMode cancellationPolicyId status')
+      .populate('customerId', 'name phone email')
+      .sort({ createdAt: -1 });
+
+    res.json({ success: true, data: bookings });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * PUT /yatra/owner/bookings/:id/decision
+ * Owner approves or rejects a pending_approval Yatra booking (with automatic 100% refund on rejection)
+ */
+exports.decideBookingApproval = async (req, res) => {
+  try {
+    const ownerId = (req.user._id || req.user.id).toString();
+    const { decision, reason } = req.body;
+
+    if (!['approve', 'reject'].includes(decision)) {
+      return res.status(400).json({ success: false, message: 'decision must be "approve" or "reject"' });
+    }
+
+    const booking = await YatraBooking.findById(req.params.id).populate('packageId');
+    if (!booking || !booking.packageId) {
+      return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+
+    const pkg = booking.packageId;
+    if (String(pkg.ownerId) !== ownerId) {
+      return res.status(403).json({ success: false, message: 'Not authorized to decide this booking' });
+    }
+
+    if (booking.status !== 'pending_approval') {
+      return res.status(400).json({
+        success: false,
+        message: `Booking is already ${booking.status}`
+      });
+    }
+
+    if (decision === 'approve') {
+      booking.status = 'confirmed';
+      booking.approvedAt = new Date();
+      await booking.save();
+
+      try {
+        await sendNotification(booking.customerId, {
+          title: 'Yatra Booking Approved',
+          body: `Your booking for ${pkg.title} has been approved! Boarding OTP: ${booking.boardingOtp}`,
+          type: 'yatra_approval',
+          referenceId: booking._id,
+          referenceType: 'system',
+          data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: 'confirmed' }
+        });
+      } catch (notifErr) {
+        console.warn('Approval notification warning:', notifErr.message);
+      }
+
+      return res.json({
+        success: true,
+        message: 'Booking approved and confirmed.',
+        data: booking
+      });
+    }
+
+    // Reject -> 100% Automatic Refund first
+    let refundAmount = 0;
+    if (booking.paymentStatus === 'paid' && booking.totalAmount > 0) {
+      refundAmount = booking.totalAmount;
+      await Wallet.atomicRefund(booking.customerId, refundAmount, {
+        transactionId: `REFUND_YTR_REJ_${booking._id.toString().slice(-8)}_${Date.now().toString().slice(-4)}`,
+        reason: reason || 'Rejected by Bus Owner',
+        description: `100% Refund — Yatra request rejected: ${pkg.title}`
+      });
+      booking.paymentStatus = 'refunded';
+    }
+
+    booking.status = 'rejected';
+    booking.rejectedAt = new Date();
+    booking.rejectionReason = reason || 'Rejected by Bus Owner';
+    booking.refundAmount = refundAmount;
+    booking.refundPercent = refundAmount > 0 ? 100 : 0;
+    booking.cancellationFee = 0;
+    await booking.save();
+
+    // Release seats and deduct revenue from package
+    const pkgDoc = await YatraPackage.findById(pkg._id);
+    if (pkgDoc) {
+      pkgDoc.bookedSeats = Math.max(0, (pkgDoc.bookedSeats || 0) - (booking.seatsBooked || 0));
+      pkgDoc.totalRevenue = Math.max(0, (pkgDoc.totalRevenue || 0) - (booking.totalAmount || 0));
+      if (pkgDoc.status === 'full' && pkgDoc.bookedSeats < pkgDoc.totalSeats) {
+        pkgDoc.status = 'active';
+      }
+      await pkgDoc.save();
+    }
+
+    try {
+      await sendNotification(booking.customerId, {
+        title: 'Yatra Booking Declined — Full Refund Issued',
+        body: refundAmount > 0
+          ? `Your request for ${pkg.title} was declined. ₹${refundAmount} has been refunded 100% to your wallet.`
+          : `Your request for ${pkg.title} was declined by the operator.`,
+        type: 'yatra_approval',
+        referenceId: booking._id,
+        referenceType: 'system',
+        data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: 'rejected', refundAmount }
+      });
+    } catch (notifErr) {
+      console.warn('Rejection notification warning:', notifErr.message);
+    }
+
+    return res.json({
+      success: true,
+      refundAmount,
+      message: refundAmount > 0
+        ? `Booking rejected. 100% refund (₹${refundAmount}) credited to customer wallet.`
+        : 'Booking rejected and seats released.',
+      data: booking
+    });
+  } catch (error) {
+    console.error('Owner booking decision error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 // ============================================================
 // CUSTOMER APIS
 // ============================================================
@@ -509,7 +664,7 @@ exports.listPackages = async (req, res) => {
   try {
     const { category, city } = req.query;
 
-    const query = { 
+    const query = {
       status: 'active',
       startDate: { $gte: new Date() }
     };
@@ -539,6 +694,9 @@ exports.listPackages = async (req, res) => {
  */
 exports.getPackageDetails = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ success: false, message: 'Package not found' });
+    }
     const pkg = await YatraPackage.findById(req.params.id)
       .populate('busId', 'busNumber busType amenities totalSeats')
       .populate('ownerId', 'name phone');
@@ -558,7 +716,10 @@ exports.getPackageDetails = async (req, res) => {
 exports.bookPackage = async (req, res) => {
   try {
     const customerId = req.user._id || req.user.id || req.userId;
-    const { packageId, passengers, mealPreference, specialRequests, paymentMethod, idempotencyKey } = req.body;
+    const {
+      packageId, passengers, mealPreference, specialRequests,
+      paymentMethod, idempotencyKey, selectedSeats: rawSelectedSeats
+    } = req.body;
 
     if (!packageId || !passengers || passengers.length === 0) {
       return res.status(400).json({ success: false, message: 'packageId and passengers are required' });
@@ -573,6 +734,15 @@ exports.bookPackage = async (req, res) => {
     }
 
     const seatsRequested = passengers.length;
+    const selectedSeats = Array.isArray(rawSelectedSeats)
+      ? rawSelectedSeats.map(s => String(s).trim()).filter(Boolean)
+      : passengers.map(p => p?.seatNumber ? String(p.seatNumber).trim() : null).filter(Boolean);
+
+    // Ensure passenger objects carry seatNumber when selectedSeats are supplied
+    const normalizedPassengers = passengers.map((p, idx) => ({
+      ...p,
+      seatNumber: p?.seatNumber || selectedSeats[idx] || undefined
+    }));
 
     // 2. ATOMIC SEAT RESERVATION (Race Condition Fix)
     // Find active package with enough seats and atomically increment bookedSeats
@@ -581,7 +751,7 @@ exports.bookPackage = async (req, res) => {
         _id: packageId,
         status: 'active',
         startDate: { $gte: new Date() },
-        $expr: { $gte: [ { $subtract: ["$totalSeats", "$bookedSeats"] }, seatsRequested ] }
+        $expr: { $gte: [{ $subtract: ["$totalSeats", "$bookedSeats"] }, seatsRequested] }
       },
       {
         $inc: { bookedSeats: seatsRequested }
@@ -595,28 +765,53 @@ exports.bookPackage = async (req, res) => {
       if (!checkPkg) return res.status(404).json({ success: false, message: 'Package not found' });
       if (checkPkg.status !== 'active') return res.status(400).json({ success: false, message: `Package is ${checkPkg.status}` });
       if (checkPkg.startDate < new Date()) return res.status(400).json({ success: false, message: 'Yatra has already departed' });
-      
+
       return res.status(400).json({
         success: false,
         message: 'Sorry, not enough seats available. Someone else just booked them!'
       });
     }
 
+    // Check specific berth/seat collisions if selectedSeats were provided
+    if (selectedSeats.length > 0) {
+      const conflictingBooking = await YatraBooking.findOne({
+        packageId: pkg._id,
+        status: { $in: ['pending', 'pending_approval', 'confirmed'] },
+        selectedSeats: { $in: selectedSeats }
+      }).select('selectedSeats');
+
+      if (conflictingBooking) {
+        await YatraPackage.findByIdAndUpdate(pkg._id, {
+          $inc: { bookedSeats: -seatsRequested }
+        });
+        const conflicts = selectedSeats.filter(s => (conflictingBooking.selectedSeats || []).includes(s));
+        return res.status(400).json({
+          success: false,
+          message: `Seat(s) ${conflicts.join(', ')} already booked by another pilgrim. Please choose other berths.`
+        });
+      }
+    }
+
     const totalAmount = pkg.pricePerPerson * seatsRequested;
     const boardingOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const confirmationMode = pkg.confirmationMode === 'manual' ? 'manual' : 'auto';
+    const initialStatus = confirmationMode === 'manual' ? 'pending_approval' : 'confirmed';
 
     // 3. Create Booking Record
     const booking = new YatraBooking({
       packageId,
       customerId,
-      passengers,
+      passengers: normalizedPassengers,
+      selectedSeats,
       seatsBooked: seatsRequested,
       pricePerPerson: pkg.pricePerPerson,
       totalAmount,
       mealPreference: mealPreference || 'veg',
       specialRequests,
       boardingOtp,
-      status: 'confirmed',
+      confirmationMode,
+      cancellationPolicyId: pkg.cancellationPolicyId || 'pol_pilgrim_easy',
+      status: initialStatus,
       paymentStatus: 'pending',
       idempotencyKey
     });
@@ -628,12 +823,12 @@ exports.bookPackage = async (req, res) => {
         if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
           throw new Error('Missing Razorpay signature details');
         }
-        
+
         const crypto = require('crypto');
         const body = razorpay_order_id + "|" + razorpay_payment_id;
         const expectedSignature = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-                                        .update(body.toString())
-                                        .digest('hex');
+          .update(body.toString())
+          .digest('hex');
 
         if (expectedSignature !== razorpay_signature) {
           throw new Error('Invalid payment signature from Razorpay');
@@ -661,6 +856,32 @@ exports.bookPackage = async (req, res) => {
       await YatraPackage.findByIdAndUpdate(pkg._id, {
         $inc: { totalRevenue: totalAmount }
       });
+
+      // Notify customer + owner non-blockingly
+      try {
+        await sendNotification(customerId, {
+          title: initialStatus === 'pending_approval' ? 'Yatra Request Sent' : 'Yatra Booking Confirmed',
+          body: initialStatus === 'pending_approval'
+            ? `Your booking for ${pkg.title} (${seatsRequested} seat(s)) is awaiting owner approval.`
+            : `Confirmed ${seatsRequested} seat(s) for ${pkg.title}. Boarding OTP: ${boardingOtp}`,
+          type: 'yatra_booking',
+          referenceId: booking._id,
+          referenceType: 'system',
+          data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: initialStatus }
+        });
+        if (pkg.ownerId) {
+          await sendNotification(pkg.ownerId, {
+            title: initialStatus === 'pending_approval' ? 'New Yatra Approval Request' : 'New Yatra Booking',
+            body: `${seatsRequested} seat(s) booked for ${pkg.title} (₹${totalAmount}).`,
+            type: 'yatra_booking',
+            referenceId: booking._id,
+            referenceType: 'system',
+            data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: initialStatus }
+          });
+        }
+      } catch (notifErr) {
+        console.warn('Yatra booking notification warning:', notifErr.message);
+      }
 
       res.status(201).json({ success: true, data: booking });
 
@@ -708,7 +929,7 @@ exports.getMyBookings = async (req, res) => {
     const yatraBookings = await YatraBooking.find({
       customerId: userObjectId
     })
-      .populate('packageId', 'title startDate endDate departurePoint destinationCity category pricePerPerson status images pickupPoints currentLocation announcements busId')
+      .populate('packageId', 'title startDate endDate departurePoint destinationCity category pricePerPerson status images pickupPoints currentLocation announcements busId confirmationMode cancellationPolicyId')
       .sort({ createdAt: -1 });
 
     console.log(`✅ Found ${yatraBookings.length} yatra bookings for ${userObjectId}`);
@@ -810,70 +1031,154 @@ exports.cancelBooking = async (req, res) => {
   try {
     const booking = await YatraBooking.findOne({
       _id: req.params.id,
-      customerId: req.user.id
+      customerId: req.user._id || req.user.id
     }).populate('packageId');
 
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
-    if (booking.status === 'cancelled') {
-      return res.status(400).json({ success: false, message: 'Already cancelled' });
-    }
-    if (booking.status === 'completed') {
-      return res.status(400).json({ success: false, message: 'Cannot cancel a completed trip' });
-    }
-
-    const pkg = booking.packageId;
-    const now = new Date();
-    const startDate = new Date(pkg.startDate);
-    const daysUntilStart = Math.ceil((startDate - now) / (1000 * 60 * 60 * 24));
-
-    // Refund policy
-    let refundAmount = 0;
-    if (daysUntilStart >= 7) {
-      refundAmount = booking.totalAmount; // 100% refund
-    } else if (daysUntilStart >= 3) {
-      refundAmount = booking.totalAmount * 0.5; // 50% refund
-    } else {
-      refundAmount = 0; // No refund within 3 days
-    }
-
-    // Process refund
-    if (refundAmount > 0 && booking.paymentStatus === 'paid') {
-      try {
-        await Wallet.atomicCredit(booking.customerId, refundAmount, {
-          transactionId: `REFUND_YTR_${booking._id.toString().slice(-8)}`,
-          source: 'money_added',
-          description: `Refund for cancelled Yatra: ${pkg.title}`
-        });
-        booking.paymentStatus = 'refunded';
-      } catch (e) {
-        console.error('Refund failed:', e);
+      if (booking.status === 'cancelled' || booking.status === 'rejected') {
+        return res.status(400).json({ success: false, message: `Booking is already ${booking.status}` });
       }
-    }
+      if (booking.status === 'completed') {
+        return res.status(400).json({ success: false, message: 'Cannot cancel a completed trip' });
+      }
 
-    booking.status = 'cancelled';
-    booking.cancellationDate = now;
-    booking.cancellationReason = req.body.reason || 'Customer cancelled';
-    booking.refundAmount = refundAmount;
+      const pkg = booking.packageId;
+      const now = new Date();
+      const { reason, cancelledMemberIndices } = req.body || {};
 
-    await booking.save();
+        const existingPassengers = Array.isArray(booking.passengers) ? booking.passengers : [];
+        const totalMembers = Math.max(1, existingPassengers.length || booking.seatsBooked || 1);
 
-    // Free up seats in package
-    const yatraPkg = await YatraPackage.findById(booking.packageId._id || booking.packageId);
-    if (yatraPkg) {
-      yatraPkg.bookedSeats = Math.max(0, yatraPkg.bookedSeats - booking.seatsBooked);
-      if (yatraPkg.status === 'full') yatraPkg.status = 'active';
-      await yatraPkg.save();
-    }
+        const requestedIndices = Array.isArray(cancelledMemberIndices)
+          ? Array.from(new Set(cancelledMemberIndices.map(Number).filter(idx => Number.isInteger(idx) && idx >= 0 && idx < totalMembers)))
+          : [];
 
-    res.json({
-      success: true,
-      data: booking,
-      refundAmount,
-      message: refundAmount > 0
-        ? `Booking cancelled. ₹${refundAmount} refunded to your wallet.`
-        : 'Booking cancelled. No refund applicable (within 3 days of trip).'
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
+        const isPartialCancel = requestedIndices.length > 0 && requestedIndices.length < totalMembers;
+        const seatsToCancel = isPartialCancel ? requestedIndices.length : booking.seatsBooked;
+        const baseCancelAmount = isPartialCancel
+          ? Math.round((booking.totalAmount / totalMembers) * seatsToCancel)
+          : booking.totalAmount;
+
+        // For pending_approval bookings cancelled prior to approval, grant 100% refund
+        const isPendingApproval = booking.status === 'pending_approval';
+        const breakdown = isPendingApproval
+          ? {
+            policy: { name: 'Pre-Approval 100% Free Cancellation' },
+            refundPercent: 100,
+            refundAmount: baseCancelAmount,
+            cancellationFee: 0,
+          }
+          : calculateRefundBreakdown({
+            policyId: booking.cancellationPolicyId || pkg?.cancellationPolicyId || 'pol_pilgrim_easy',
+            totalAmount: baseCancelAmount,
+            departureDate: pkg?.startDate || booking.createdAt,
+            departureTime: pkg?.departurePoint?.time || '06:00 AM',
+            cancellationDate: now
+          });
+
+        const refundAmount = breakdown.refundAmount;
+        const cancellationFee = breakdown.cancellationFee;
+        const refundPercent = breakdown.refundPercent;
+        const cancelledPolicyName = breakdown.policy?.name || 'Standard Policy';
+
+        // Process wallet refund BEFORE updating booking status (fail loud if wallet credit fails)
+        if (refundAmount > 0 && booking.paymentStatus === 'paid') {
+          const txnSuffix = isPartialCancel ? `PART_${Date.now().toString().slice(-6)}` : 'FULL';
+          await Wallet.atomicRefund(booking.customerId, refundAmount, {
+            transactionId: `REFUND_YTR_${booking._id.toString().slice(-8)}_${txnSuffix}`,
+            reason: reason || 'Customer cancelled',
+            description: `${isPartialCancel ? 'Partial refund' : 'Refund'} (${refundPercent}%) for cancelled Yatra: ${pkg?.title || 'Yatra Package'}`
+          });
+        }
+
+    if(isPartialCancel) {
+                const cancelSet = new Set(requestedIndices);
+                const removedPassengers = [];
+                const keptPassengers = [];
+
+                if (existingPassengers.length > 0) {
+                  existingPassengers.forEach((p, idx) => {
+                    if (cancelSet.has(idx)) removedPassengers.push(p);
+                    else keptPassengers.push(p);
+                  });
+                }
+
+                const existingSeats = Array.isArray(booking.selectedSeats) ? booking.selectedSeats : [];
+                const removedSeats = removedPassengers.map(p => p?.seatNumber).filter(Boolean);
+                const keptSeats = existingSeats.filter((s, idx) => {
+                  if (removedSeats.length > 0) return !removedSeats.includes(s);
+                  return !cancelSet.has(idx);
+                });
+
+                booking.passengers = keptPassengers;
+                booking.selectedSeats = keptSeats;
+                booking.seatsBooked = Math.max(1, keptPassengers.length || (booking.seatsBooked - seatsToCancel));
+                booking.totalAmount = Math.max(0, booking.totalAmount - baseCancelAmount);
+                booking.partialRefundAmount = (booking.partialRefundAmount || 0) + refundAmount;
+                booking.partialCancellations = booking.partialCancellations || [];
+                booking.partialCancellations.push({
+                  cancelledAt: now,
+                  seatsCancelled: seatsToCancel,
+                  passengerNames: removedPassengers.map(p => p?.name).filter(Boolean),
+                  refundAmount,
+                  cancellationFee,
+                  refundPercent,
+                  reason: reason || 'Partial member cancellation'
+                });
+              } else {
+                if(refundAmount > 0 && booking.paymentStatus === 'paid') {
+              booking.paymentStatus = 'refunded';
+            }
+            booking.status = 'cancelled';
+            booking.cancellationDate = now;
+            booking.cancellationReason = reason || 'Customer cancelled';
+            booking.refundAmount = refundAmount;
+            booking.cancellationFee = cancellationFee;
+            booking.refundPercent = refundPercent;
+            booking.cancelledPolicyName = cancelledPolicyName;
+          }
+
+          await booking.save();
+
+          // Free up seats in package
+          const yatraPkg = await YatraPackage.findById(booking.packageId?._id || booking.packageId);
+          if (yatraPkg) {
+            yatraPkg.bookedSeats = Math.max(0, (yatraPkg.bookedSeats || 0) - seatsToCancel);
+            if (yatraPkg.status === 'full' && yatraPkg.bookedSeats < yatraPkg.totalSeats) {
+              yatraPkg.status = 'active';
+            }
+            await yatraPkg.save();
+          }
+
+          try {
+            await sendNotification(booking.customerId, {
+              title: isPartialCancel ? 'Yatra Partial Cancellation Processed' : 'Yatra Booking Cancelled',
+              body: refundAmount > 0
+                ? `₹${refundAmount} (${refundPercent}%) refunded to your wallet for ${pkg?.title || 'Yatra'}.`
+                : `Cancellation completed for ${pkg?.title || 'Yatra'} (${cancelledPolicyName}).`,
+              type: 'yatra_cancelled',
+              referenceId: booking._id,
+              referenceType: 'system',
+              data: { bookingId: booking._id.toString(), refundAmount, isPartialCancel }
+            });
+          } catch (notifErr) {
+            console.warn('Yatra cancel notification warning:', notifErr.message);
+          }
+
+          res.json({
+            success: true,
+            data: booking,
+            isPartialCancel,
+            seatsCancelled: seatsToCancel,
+            refundAmount,
+            cancellationFee,
+            refundPercent,
+            policyName: cancelledPolicyName,
+            message: refundAmount > 0
+                ? `${isPartialCancel ? `${seatsToCancel} member(s) removed` : 'Booking cancelled'}. ₹${refundAmount} (${refundPercent}%) refunded to your wallet.`
+                : `${isPartialCancel ? `${seatsToCancel} member(s) removed` : 'Booking cancelled'}. No refund applicable under ${cancelledPolicyName}.`
+          });
+        } catch (error) {
+          res.status(500).json({ success: false, message: error.message });
+        }
+      };

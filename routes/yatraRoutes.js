@@ -22,6 +22,10 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage: storage });
 
+// Public Yatra package browsing (before global protect)
+router.get('/packages', yatraController.listPackages);
+router.get('/packages/:id', yatraController.getPackageDetails);
+
 router.use(protect);
 
 // ── Customer ─────────────────────────────────────────────────
@@ -37,7 +41,7 @@ router.use(protect);
  *       200:
  *         description: Successful response
  */
-router.get('/packages', yatraController.listPackages);
+// (GET /packages mounted publicly above protect middleware)
 /**
  * @swagger
  * /api/yatra/packages/{id}:
@@ -56,7 +60,7 @@ router.get('/packages', yatraController.listPackages);
  *       200:
  *         description: Successful response
  */
-router.get('/packages/:id', yatraController.getPackageDetails);
+// (GET /packages/:id mounted publicly above protect middleware)
 /**
  * @swagger
  * /api/yatra/book:
@@ -305,5 +309,7 @@ router.delete('/owner/packages/:id', yatraController.deletePackage);
  *         description: Successful response
  */
 router.get('/owner/packages/:id/bookings', yatraController.getPackageBookings);
+router.get('/owner/bookings', yatraController.getOwnerAllBookings);
+router.put('/owner/bookings/:id/decision', yatraController.decideBookingApproval);
 
 module.exports = router;
