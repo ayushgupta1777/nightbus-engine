@@ -106,6 +106,29 @@ async function getIssueById(id) {
   return { source: 'none', issue: null };
 }
 
+async function resolveIssueInDb(id, payload = {}) {
+  for (const ep of API_ENDPOINTS) {
+    const res = await fetchFromApi(ep, `/${id}`, 'PATCH', payload);
+    if (res && res.success) {
+      return { success: true, source: ep, data: res.data };
+    }
+  }
+
+  if (process.env.MONGODB_URI) {
+    try {
+      if (mongoose.connection.readyState === 0) {
+        await mongoose.connect(process.env.MONGODB_URI);
+      }
+      const updated = await QaFeedback.findByIdAndUpdate(id, { $set: payload }, { new: true });
+      if (updated) return { success: true, source: 'local_mongo', data: updated };
+    } catch {
+      // Ignore
+    }
+  }
+
+  return { success: false };
+}
+
 async function eraseIssue(id) {
   for (const ep of API_ENDPOINTS) {
     const res = await fetchFromApi(ep, `/${id}`, 'DELETE');
@@ -196,30 +219,55 @@ async function main() {
       } else {
         console.error(`❌ Issue ${id} could not be erased.`);
       }
-    } else if (action === '--resolve-and-erase') {
+    } else if (action === '--resolve-and-erase' || action === '--resolve') {
       const id = args[1];
-      const notesIndex = args.indexOf('--notes');
-      const notes = notesIndex !== -1 ? args.slice(notesIndex + 1).join(' ') : 'Fixed and verified by AI.';
+      const getFlag = (flag, fallback = '') => {
+        const idx = args.indexOf(flag);
+        if (idx === -1) return fallback;
+        const collected = [];
+        for (let i = idx + 1; i < args.length; i++) {
+          if (args[i].startsWith('--')) break;
+          collected.push(args[i]);
+        }
+        return collected.join(' ') || fallback;
+      };
+
+      const notes = getFlag('--notes', 'Fixed and verified by AI.');
+      const understanding = getFlag('--understanding', '');
+      const resultSummary = getFlag('--result', notes);
+      const filesRaw = getFlag('--files', '');
+      const customScreenUrl = getFlag('--screen-url', '');
 
       if (!id) {
-        console.error('❌ Usage: node qaResolver.js --resolve-and-erase <id> --notes "<resolution notes>"');
+        console.error('❌ Usage: node qaResolver.js --resolve <id> --understanding "..." --notes "..." --result "..."');
         process.exit(1);
       }
 
-      // 1. Fetch details before erasing for the audit log
+      // 1. Fetch details for audit log & screen URL
       const { issue } = await getIssueById(id);
-      const issueData = issue || { _id: id, title: 'Resolved Ticket', description: notes };
+      const issueData = issue || { _id: id, title: 'Resolved Ticket', description: notes, route: '/' };
+      const filesModified = filesRaw ? filesRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const routePath = issueData.route || '/';
+      const computedScreenUrl = customScreenUrl || issueData.screenUrl || `https://ayushgupta1777.github.io/nightbus-dev${routePath.startsWith('/') ? routePath : `/${routePath}`}`;
 
       // 2. Append to permanent QA_RESOLUTION_LOG.md
-      appendToAuditLog(issueData, notes);
+      appendToAuditLog(issueData, resultSummary, filesModified);
       console.log(`📝 Logged resolution to QA_RESOLUTION_LOG.md`);
 
-      // 3. Erase from DB
-      const result = await eraseIssue(id);
+      // 3. Archive as 'resolved' in DB (preserves QA history, sends completion email to support@nightbusjourney.com + tester)
+      const result = await resolveIssueInDb(id, {
+        status: 'resolved',
+        aiUnderstanding: understanding || `AI analyzed ${issueData.screenName || 'screen'} (${routePath}) for ${issueData.userRole || 'customer'} flow and implemented the requested change.`,
+        aiResultSummary: resultSummary,
+        aiResolutionNotes: notes,
+        filesModified,
+        screenUrl: computedScreenUrl,
+        sendEmail: true
+      });
       if (result.success) {
-        console.log(`✅ Issue ${id} successfully ERASED from ${result.source} database queue!`);
+        console.log(`✅ Issue ${id} marked RESOLVED in ${result.source} (kept in QA History & notified owner email)!`);
       } else {
-        console.warn(`⚠️ Issue was logged, but could not be erased from DB.`);
+        console.warn(`⚠️ Issue was logged to markdown, but DB status update failed.`);
       }
     } else {
       // Default: --next (Fetch next pending issue for AI resolution)

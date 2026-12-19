@@ -1,4 +1,11 @@
 const QaFeedback = require('../models/QaFeedback');
+const { sendQaResolutionEmail } = require('../utils/emailService');
+
+const buildDefaultScreenUrl = (route = '/') => {
+  const base = process.env.STAGING_WEB_URL || 'https://ayushgupta1777.github.io/nightbus-dev';
+  const clean = String(route || '/').startsWith('/') ? String(route || '/') : `/${route}`;
+  return `${base}${clean === '/' ? '/' : clean}`;
+};
 
 // @desc Create a new QA Feedback / Issue Report
 // @route POST /api/qa-feedback
@@ -15,7 +22,10 @@ exports.createFeedback = async (req, res) => {
       userId,
       viewport,
       consoleLogs,
-      metadata
+      metadata,
+      testerName,
+      testerEmail,
+      screenUrl
     } = req.body;
 
     if (!description || !route) {
@@ -36,7 +46,10 @@ exports.createFeedback = async (req, res) => {
       userId: userId || null,
       viewport: viewport || {},
       consoleLogs: Array.isArray(consoleLogs) ? consoleLogs : [],
-      metadata: metadata || {}
+      metadata: metadata || {},
+      testerName: testerName || metadata?.userName || 'QA Tester',
+      testerEmail: testerEmail || metadata?.testerEmail || 'support@nightbusjourney.com',
+      screenUrl: screenUrl || buildDefaultScreenUrl(route)
     });
 
     res.status(201).json({
@@ -166,7 +179,19 @@ exports.getFeedbackById = async (req, res) => {
 // @route PATCH /api/qa-feedback/:id
 exports.updateFeedback = async (req, res) => {
   try {
-    const { status, aiResolutionNotes, severity, type } = req.body;
+    const {
+      status,
+      aiResolutionNotes,
+      aiUnderstanding,
+      aiResultSummary,
+      filesModified,
+      screenUrl,
+      testerVerified,
+      testerVerifyNote,
+      severity,
+      type,
+      sendEmail
+    } = req.body;
     const updateData = {};
 
     if (status) {
@@ -174,12 +199,21 @@ exports.updateFeedback = async (req, res) => {
       if (status === 'resolved') {
         updateData.resolvedAt = new Date();
       }
+      if (status === 'pending') {
+        updateData.resolvedAt = null;
+      }
     }
     if (aiResolutionNotes !== undefined) updateData.aiResolutionNotes = aiResolutionNotes;
+    if (aiUnderstanding !== undefined) updateData.aiUnderstanding = aiUnderstanding;
+    if (aiResultSummary !== undefined) updateData.aiResultSummary = aiResultSummary;
+    if (Array.isArray(filesModified)) updateData.filesModified = filesModified;
+    if (screenUrl !== undefined) updateData.screenUrl = screenUrl;
+    if (testerVerified) updateData.testerVerified = testerVerified;
+    if (testerVerifyNote !== undefined) updateData.testerVerifyNote = testerVerifyNote;
     if (severity) updateData.severity = severity;
     if (type) updateData.type = type;
 
-    const feedback = await QaFeedback.findByIdAndUpdate(
+    let feedback = await QaFeedback.findByIdAndUpdate(
       req.params.id,
       { $set: updateData },
       { new: true }
@@ -190,6 +224,18 @@ exports.updateFeedback = async (req, res) => {
         success: false,
         message: 'Feedback report not found.'
       });
+    }
+
+    if (status === 'resolved' && sendEmail !== false) {
+      try {
+        const mailRes = await sendQaResolutionEmail(feedback);
+        if (mailRes?.success) {
+          feedback.emailNotifiedAt = new Date();
+          await feedback.save();
+        }
+      } catch (mailErr) {
+        console.warn('QA completion email warning:', mailErr.message);
+      }
     }
 
     res.status(200).json({

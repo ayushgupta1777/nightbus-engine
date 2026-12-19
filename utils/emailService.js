@@ -52,6 +52,69 @@ const transporter = nodemailer.createTransport({
   }
 });
 
+const dispatchEmail = async ({ to, subject, text, html, senderName = 'Night Bus Auth' }) => {
+  const recipients = (Array.isArray(to) ? to : [to]).filter((e) => e && String(e).includes('@'));
+  if (recipients.length === 0) {
+    return { success: false, error: 'No valid email recipients provided' };
+  }
+
+  // 1. Prefer Brevo HTTP API if key is set (safe from Hostinger SMTP port blocks)
+  if (process.env.BREVO_API_KEY) {
+    try {
+      const response = await postJSON(
+        'https://api.brevo.com/v3/smtp/email',
+        {
+          'accept': 'application/json',
+          'api-key': process.env.BREVO_API_KEY,
+          'content-type': 'application/json'
+        },
+        {
+          sender: {
+            name: senderName,
+            email: process.env.BREVO_SENDER || process.env.GMAIL_USER || process.env.SMTP_USER || 'support@nightbusjourney.com'
+          },
+          to: recipients.map((email) => ({ email })),
+          subject,
+          htmlContent: html,
+          textContent: text
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(response.data.message || 'Failed to send via Brevo API');
+      }
+
+      console.log(`✅ Email sent successfully to ${recipients.join(', ')} via Brevo API`);
+      return { success: true, messageId: response.data.messageId };
+    } catch (error) {
+      console.error('❌ Brevo API Email Error:', error);
+      return { success: false, error: error.message };
+    }
+  }
+
+  // 2. Fallback to Nodemailer SMTP
+  try {
+    const mailOptions = {
+      from: `"${senderName}" <${process.env.GMAIL_USER || process.env.SMTP_USER}>`,
+      to: recipients.join(', '),
+      subject,
+      text,
+      html
+    };
+
+    const info = await transporter.sendMail(mailOptions);
+    console.log(`✅ Email sent successfully to ${recipients.join(', ')}: ${info.messageId}`);
+
+    return { success: true, messageId: info.messageId };
+  } catch (error) {
+    console.error('❌ SMTP Email Error:', error);
+    if (error.code === 'EAUTH') {
+      console.log('💡 TIP: Check if SMTP_PASS / GMAIL_APP_PASS is a valid App Password and not blocked.');
+    }
+    return { success: false, error: error.message };
+  }
+};
+
 const sendOTP = async (email, otp) => {
   const htmlContent = `
     <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #eee; border-radius: 10px; max-width: 500px;">
@@ -67,64 +130,73 @@ const sendOTP = async (email, otp) => {
     </div>
   `;
 
-  // 1. If Brevo API key is available, use Brevo HTTP API (Safe from Hostinger SMTP Port Blocking)
-  if (process.env.BREVO_API_KEY) {
-    try {
-      console.log('Sending OTP via Brevo HTTP API...');
-      const response = await postJSON(
-        'https://api.brevo.com/v3/smtp/email',
-        {
-          'accept': 'application/json',
-          'api-key': process.env.BREVO_API_KEY,
-          'content-type': 'application/json'
-        },
-        {
-          sender: {
-            name: "Night Bus Auth",
-            email: process.env.BREVO_SENDER || process.env.GMAIL_USER || process.env.SMTP_USER
-          },
-          to: [{ email: email }],
-          subject: 'Your Verification Code - Night Bus',
-          htmlContent: htmlContent
-        }
-      );
+  return dispatchEmail({
+    to: email,
+    subject: 'Your Verification Code - Night Bus',
+    text: `Your OTP for Night Bus is: ${otp}. It expires in 10 minutes.`,
+    html: htmlContent,
+    senderName: 'Night Bus Auth'
+  });
+};
 
-      if (!response.ok) {
-        throw new Error(response.data.message || 'Failed to send via Brevo API');
-      }
+const sendQaResolutionEmail = async (ticket, extraRecipients = []) => {
+  const baseStaging = process.env.STAGING_WEB_URL || 'https://ayushgupta1777.github.io/nightbus-dev';
+  const cleanRoute = (ticket.route || '/').startsWith('/') ? (ticket.route || '/') : `/${ticket.route}`;
+  const screenLink = ticket.screenUrl || `${baseStaging}${cleanRoute === '/' ? '/' : cleanRoute}`;
+  const portalLink = `${baseStaging}/qa-portal`;
 
-      console.log(`✅ Email sent successfully to ${email} via Brevo API`);
-      return { success: true, messageId: response.data.messageId };
-    } catch (error) {
-      console.error('❌ Brevo API Email Error:', error);
-      return { success: false, error: error.message };
-    }
-  }
+  const recipients = Array.from(
+    new Set(
+      [
+        process.env.QA_NOTIFY_EMAIL || 'support@nightbusjourney.com',
+        'support@nightbusjourney.com',
+        ticket.testerEmail,
+        ...(Array.isArray(extraRecipients) ? extraRecipients : [extraRecipients])
+      ]
+        .filter((x) => x && String(x).includes('@'))
+        .map((x) => String(x).trim().toLowerCase())
+    )
+  );
 
-  // 2. Fallback to Nodemailer SMTP
-  try {
-    const mailOptions = {
-      from: `"Night Bus Auth" <${process.env.GMAIL_USER || process.env.SMTP_USER}>`,
-      to: email,
-      subject: 'Your Verification Code - Night Bus',
-      text: `Your OTP for Night Bus is: ${otp}. It expires in 10 minutes.`,
-      html: htmlContent
-    };
+  const understandingText = ticket.aiUnderstanding || 'Reviewed reported screen behavior, user role flow, and exact requirements submitted by the QA tester.';
+  const resultText = ticket.aiResultSummary || ticket.aiResolutionNotes || 'Fix implemented, linted, built, and deployed to staging.';
 
-    const info = await transporter.sendMail(mailOptions);
-    console.log(`✅ Email sent successfully to ${email}: ${info.messageId}`);
-    
-    return { success: true, messageId: info.messageId };
-  } catch (error) {
-    console.error('❌ SMTP Email Error:', error);
-    if (error.code === 'EAUTH') {
-      console.log('💡 TIP: Check if GMAIL_APP_PASS is a valid App Password and not your regular password.');
-    }
-    return { success: false, error: error.message };
-  }
+  const html = `
+    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; max-width: 600px; background: #ffffff;">
+      <div style="background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%); color: #ffffff; padding: 16px 20px; border-radius: 10px;">
+        <h2 style="margin: 0; font-size: 18px;">✅ QA Ticket Resolved & Deployed — Night Bus</h2>
+        <p style="margin: 4px 0 0; font-size: 12px; color: #e0e7ff;">Ticket #${ticket._id || ''} • ${ticket.screenName || 'Screen'} (${ticket.userRole || 'customer'})</p>
+      </div>
+      <div style="margin-top: 16px;">
+        <p style="font-size: 12px; font-weight: bold; color: #64748b; text-transform: uppercase; margin-bottom: 4px;">Your Test / Requirement</p>
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #0f172a;">${ticket.description || ticket.title || ''}</div>
+      </div>
+      <div style="margin-top: 14px;">
+        <p style="font-size: 12px; font-weight: bold; color: #4338ca; text-transform: uppercase; margin-bottom: 4px;">What AI Understood</p>
+        <div style="background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #1e1b4b;">${understandingText}</div>
+      </div>
+      <div style="margin-top: 14px;">
+        <p style="font-size: 12px; font-weight: bold; color: #047857; text-transform: uppercase; margin-bottom: 4px;">Fixes Done & Verification Result</p>
+        <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #064e3b;">${resultText}</div>
+      </div>
+      <div style="margin-top: 18px;">
+        <a href="${screenLink}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; font-weight: bold; padding: 10px 16px; border-radius: 8px; font-size: 13px; margin-right: 8px;">Verify Screen Now →</a>
+        <a href="${portalLink}" style="display: inline-block; background: #f1f5f9; color: #0f172a; text-decoration: none; font-weight: bold; padding: 10px 16px; border-radius: 8px; font-size: 13px;">Open QA History Portal</a>
+      </div>
+    </div>
+  `;
+
+  return dispatchEmail({
+    to: recipients,
+    subject: `✅ QA Resolved [${ticket.screenName || 'Screen'}]: ${(ticket.title || 'Update').slice(0, 55)}`,
+    text: `QA Ticket Resolved (#${ticket._id})\nScreen: ${ticket.screenName} (${screenLink})\nWhat AI Understood: ${understandingText}\nResult: ${resultText}\nQA Portal: ${portalLink}`,
+    html,
+    senderName: 'Night Bus QA Bot'
+  });
 };
 
 module.exports = {
-  sendOTP
+  sendOTP,
+  sendQaResolutionEmail
 };
 

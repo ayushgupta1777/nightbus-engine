@@ -58,9 +58,48 @@ const qaFeedbackSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.Mixed,
     default: {}
   },
+  testerName: {
+    type: String,
+    trim: true,
+    default: 'QA Tester'
+  },
+  testerEmail: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  screenUrl: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  aiUnderstanding: {
+    type: String,
+    default: ''
+  },
+  aiResultSummary: {
+    type: String,
+    default: ''
+  },
   aiResolutionNotes: {
     type: String,
     default: ''
+  },
+  filesModified: [{
+    type: String
+  }],
+  testerVerified: {
+    type: String,
+    enum: ['unreviewed', 'verified', 'reopened'],
+    default: 'unreviewed'
+  },
+  testerVerifyNote: {
+    type: String,
+    default: ''
+  },
+  emailNotifiedAt: {
+    type: Date,
+    default: null
   },
   resolvedAt: {
     type: Date,
