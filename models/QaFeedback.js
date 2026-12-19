@@ -54,6 +54,9 @@ const qaFeedbackSchema = new mongoose.Schema({
   consoleLogs: [{
     type: String
   }],
+  images: [{
+    type: String
+  }],
   metadata: {
     type: mongoose.Schema.Types.Mixed,
     default: {}

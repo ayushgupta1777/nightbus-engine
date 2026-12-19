@@ -7,6 +7,20 @@ const buildDefaultScreenUrl = (route = '/') => {
   return `${base}${clean === '/' ? '/' : clean}`;
 };
 
+// @desc Upload QA screenshots
+// @route POST /api/qa-feedback/upload-images
+exports.uploadQaImages = async (req, res) => {
+  try {
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ success: false, message: 'No image files uploaded.' });
+    }
+    const urls = req.files.map((f) => `/uploads/qa/${f.filename}`);
+    res.status(200).json({ success: true, data: urls });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to upload QA images.', error: error.message });
+  }
+};
+
 // @desc Create a new QA Feedback / Issue Report
 // @route POST /api/qa-feedback
 exports.createFeedback = async (req, res) => {
@@ -22,6 +36,7 @@ exports.createFeedback = async (req, res) => {
       userId,
       viewport,
       consoleLogs,
+      images,
       metadata,
       testerName,
       testerEmail,
@@ -35,6 +50,10 @@ exports.createFeedback = async (req, res) => {
       });
     }
 
+    const safeImages = Array.isArray(images)
+      ? images.slice(0, 4)
+      : (Array.isArray(metadata?.images) ? metadata.images.slice(0, 4) : []);
+
     const feedback = await QaFeedback.create({
       title: title || (description.length > 50 ? description.substring(0, 50) + '...' : description),
       description,
@@ -46,7 +65,11 @@ exports.createFeedback = async (req, res) => {
       userId: userId || null,
       viewport: viewport || {},
       consoleLogs: Array.isArray(consoleLogs) ? consoleLogs : [],
-      metadata: metadata || {},
+      images: safeImages,
+      metadata: {
+        ...(metadata || {}),
+        ...(safeImages.length > 0 ? { images: safeImages } : {})
+      },
       testerName: testerName || metadata?.userName || 'QA Tester',
       testerEmail: testerEmail || metadata?.testerEmail || 'support@nightbusjourney.com',
       screenUrl: screenUrl || buildDefaultScreenUrl(route)

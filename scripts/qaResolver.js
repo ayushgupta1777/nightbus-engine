@@ -312,6 +312,41 @@ async function main() {
         console.log('------------------------------------------------------------');
       }
 
+      const attachedImages = Array.isArray(issue.images) && issue.images.length > 0
+        ? issue.images
+        : (Array.isArray(issue.metadata?.images) ? issue.metadata.images : []);
+      if (attachedImages.length > 0) {
+        const inspectDir = path.join(__dirname, '../uploads/qa_inspect');
+        if (!fs.existsSync(inspectDir)) fs.mkdirSync(inspectDir, { recursive: true });
+        console.log(`Attached Images (${attachedImages.length}):`);
+        for (let i = 0; i < attachedImages.length; i++) {
+          const img = String(attachedImages[i] || '');
+          const dataMatch = img.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
+          if (dataMatch) {
+            const ext = dataMatch[1].replace('jpeg', 'jpg');
+            const outPath = path.join(inspectDir, `${issue._id}_${i + 1}.${ext}`);
+            fs.writeFileSync(outPath, Buffer.from(dataMatch[2], 'base64'));
+            console.log(`  [${i + 1}] Saved for read_file inspection: ${outPath}`);
+          } else {
+            const resolvedUrl = img.startsWith('/') ? `https://server.nightbusjourney.com${img}` : img;
+            try {
+              const resp = await fetch(resolvedUrl);
+              if (resp.ok) {
+                const buf = Buffer.from(await resp.arrayBuffer());
+                const outPath = path.join(inspectDir, `${issue._id}_${i + 1}.jpg`);
+                fs.writeFileSync(outPath, buf);
+                console.log(`  [${i + 1}] Downloaded for read_file inspection: ${outPath}`);
+              } else {
+                console.log(`  [${i + 1}] URL: ${resolvedUrl}`);
+              }
+            } catch {
+              console.log(`  [${i + 1}] URL: ${resolvedUrl}`);
+            }
+          }
+        }
+        console.log('------------------------------------------------------------');
+      }
+
       console.log(`After fixing and verifying with "npm run build":`);
       console.log(`  node bus/server/scripts/qaResolver.js --resolve-and-erase ${issue._id} --notes "<what you fixed>"\n`);
     }
