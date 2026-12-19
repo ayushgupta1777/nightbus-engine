@@ -402,3 +402,114 @@ exports.getActiveTopics = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
+/**
+ * POST /api/notifications/sos
+ * Customer 3-second Emergency SOS trigger: immediately alerts the booked Bus Captain & Bus Owner.
+ */
+exports.triggerEmergencySos = async (req, res) => {
+  try {
+    const User = require('../models/User');
+    const Journey = require('../models/Journey');
+    const Bus = require('../models/Bus');
+    const YatraBooking = require('../models/YatraBooking');
+
+    const { bookingId, pnr, busNumber, seatNumber, routeText, location, passengerPhone, note } = req.body || {};
+    const customer = await User.findById(req.userId).select('name phone');
+    const passengerName = customer?.name || req.body?.passengerName || 'Passenger';
+    const phone = passengerPhone || customer?.phone || 'On file';
+
+    const recipientIds = new Set();
+    let resolvedBusNumber = busNumber || 'Active Coach';
+    let resolvedPnr = pnr || '';
+
+    // 1. Resolve from live Journey or Bus if available
+    if (bookingId && require('mongoose').Types.ObjectId.isValid(bookingId)) {
+      const journey = await Journey.findById(bookingId).populate({
+        path: 'segments',
+        populate: { path: 'busId', select: 'ownerId busNumber assignedStaff driverId captainId' },
+      });
+      if (journey?.segments?.length) {
+        const bus = journey.segments[0]?.busId;
+        if (bus) {
+          if (bus.ownerId) recipientIds.add(bus.ownerId.toString());
+          if (bus.driverId) recipientIds.add(bus.driverId.toString());
+          if (bus.captainId) recipientIds.add(bus.captainId.toString());
+          if (Array.isArray(bus.assignedStaff)) {
+            bus.assignedStaff.forEach((s) => s && recipientIds.add(s.toString()));
+          }
+          resolvedBusNumber = bus.busNumber || resolvedBusNumber;
+        }
+        resolvedPnr = journey.bookingReference || resolvedPnr;
+      } else {
+        const yatraBooking = await YatraBooking.findById(bookingId).populate('packageId');
+        if (yatraBooking?.packageId) {
+          if (yatraBooking.packageId.ownerId) recipientIds.add(yatraBooking.packageId.ownerId.toString());
+          resolvedPnr = yatraBooking.bookingRef || resolvedPnr;
+        }
+      }
+    }
+
+    if (busNumber) {
+      const matchedBus = await Bus.findOne({ busNumber }).select('ownerId driverId captainId assignedStaff');
+      if (matchedBus) {
+        if (matchedBus.ownerId) recipientIds.add(matchedBus.ownerId.toString());
+        if (matchedBus.driverId) recipientIds.add(matchedBus.driverId.toString());
+        if (matchedBus.captainId) recipientIds.add(matchedBus.captainId.toString());
+        if (Array.isArray(matchedBus.assignedStaff)) {
+          matchedBus.assignedStaff.forEach((s) => s && recipientIds.add(s.toString()));
+        }
+      }
+    }
+
+    const locText = location?.lat && location?.lng
+      ? `GPS: ${Number(location.lat).toFixed(4)}, ${Number(location.lng).toFixed(4)}`
+      : (routeText || 'Onboard Passenger');
+
+    const title = `🚨 URGENT PASSENGER SOS • ${resolvedBusNumber}`;
+    const body = `${passengerName} (${phone})${seatNumber ? ` • Berth ${seatNumber}` : ''}${resolvedPnr ? ` • PNR ${resolvedPnr}` : ''}. ${note || 'Passenger held 3s SOS emergency alert!'} (${locText})`;
+
+    // Dispatch high-priority alert to Bus Owner & Captain(s)
+    const sentTo = [];
+    for (const targetId of recipientIds) {
+      try {
+        await sendNotification(targetId, {
+          title,
+          body,
+          type: 'emergency_sos',
+          referenceId: bookingId || undefined,
+          referenceType: 'journey',
+          data: { bookingId, pnr: resolvedPnr, busNumber: resolvedBusNumber, seatNumber, location, urgent: true },
+        });
+        sentTo.push(targetId);
+      } catch (err) {
+        console.warn('SOS recipient notify warn:', err.message);
+      }
+    }
+
+    // Also store passenger receipt notification
+    try {
+      await sendNotification(req.userId, {
+        title: '🆘 SOS Alert Sent to Bus Captain & Owner',
+        body: `Priority alert dispatched for ${resolvedBusNumber}${seatNumber ? ` (Berth ${seatNumber})` : ''}. Immediate assistance notified.`,
+        type: 'emergency_sos',
+        referenceId: bookingId || undefined,
+        referenceType: 'journey',
+      });
+    } catch {}
+
+    res.status(200).json({
+      success: true,
+      message: 'Emergency SOS dispatched to Bus Captain & Bus Owner.',
+      data: {
+        notifiedCount: sentTo.length,
+        busNumber: resolvedBusNumber,
+        pnr: resolvedPnr,
+        triggeredAt: new Date().toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error('SOS dispatch error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};

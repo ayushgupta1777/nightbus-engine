@@ -232,4 +232,6 @@ router.post('/booking-confirmation', auth.verifyToken, notificationController.bo
  */
 router.post('/booking-cancellation', auth.verifyToken, notificationController.bookingCancellation);
 
+router.post('/sos', auth.verifyToken, notificationController.triggerEmergencySos);
+
 module.exports = router;
