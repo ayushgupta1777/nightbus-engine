@@ -23,7 +23,7 @@ const qaFeedbackSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['pending', 'in_progress', 'resolved', 'closed'],
+    enum: ['pending', 'in_progress', 'resolved', 'closed', 'revert_requested', 'reverted'],
     default: 'pending'
   },
   route: {
@@ -91,9 +91,25 @@ const qaFeedbackSchema = new mongoose.Schema({
   filesModified: [{
     type: String
   }],
+  commitHash: {
+    type: String,
+    default: ''
+  },
+  revertReason: {
+    type: String,
+    default: ''
+  },
+  revertRequestedAt: {
+    type: Date,
+    default: null
+  },
+  revertedAt: {
+    type: Date,
+    default: null
+  },
   testerVerified: {
     type: String,
-    enum: ['unreviewed', 'verified', 'reopened'],
+    enum: ['unreviewed', 'verified', 'reopened', 'reverted'],
     default: 'unreviewed'
   },
   testerVerifyNote: {

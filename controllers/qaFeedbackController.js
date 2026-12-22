@@ -135,8 +135,8 @@ exports.getNextPending = async (req, res) => {
     // Priority order: critical > high > medium > low
     const severityOrder = { critical: 1, high: 2, medium: 3, low: 4 };
     
-    // Find all pending issues
-    const pendingIssues = await QaFeedback.find({ status: 'pending' })
+    // Find all pending or revert-requested issues
+    const pendingIssues = await QaFeedback.find({ status: { $in: ['pending', 'revert_requested'] } })
       .sort({ createdAt: 1 })
       .limit(20)
       .lean();
@@ -208,9 +208,12 @@ exports.updateFeedback = async (req, res) => {
       aiUnderstanding,
       aiResultSummary,
       filesModified,
+      commitHash,
+      revertReason,
       screenUrl,
       testerVerified,
       testerVerifyNote,
+      metadata,
       severity,
       type,
       sendEmail
@@ -222,6 +225,12 @@ exports.updateFeedback = async (req, res) => {
       if (status === 'resolved') {
         updateData.resolvedAt = new Date();
       }
+      if (status === 'reverted') {
+        updateData.revertedAt = new Date();
+      }
+      if (status === 'revert_requested') {
+        updateData.revertRequestedAt = new Date();
+      }
       if (status === 'pending') {
         updateData.resolvedAt = null;
       }
@@ -230,9 +239,12 @@ exports.updateFeedback = async (req, res) => {
     if (aiUnderstanding !== undefined) updateData.aiUnderstanding = aiUnderstanding;
     if (aiResultSummary !== undefined) updateData.aiResultSummary = aiResultSummary;
     if (Array.isArray(filesModified)) updateData.filesModified = filesModified;
+    if (commitHash !== undefined) updateData.commitHash = commitHash;
+    if (revertReason !== undefined) updateData.revertReason = revertReason;
     if (screenUrl !== undefined) updateData.screenUrl = screenUrl;
     if (testerVerified) updateData.testerVerified = testerVerified;
     if (testerVerifyNote !== undefined) updateData.testerVerifyNote = testerVerifyNote;
+    if (metadata && typeof metadata === 'object') updateData.metadata = metadata;
     if (severity) updateData.severity = severity;
     if (type) updateData.type = type;
 
@@ -271,6 +283,44 @@ exports.updateFeedback = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Failed to update feedback.',
+      error: error.message
+    });
+  }
+};
+
+// @desc Request reverting/revoking AI changes for a resolved ticket
+// @route POST /api/qa-feedback/:id/revert
+exports.requestRevert = async (req, res) => {
+  try {
+    const reason = (req.body?.revertReason || req.body?.reason || 'QA requested reverting AI changes that affected other screens').trim();
+    const feedback = await QaFeedback.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          status: 'revert_requested',
+          revertReason: reason,
+          revertRequestedAt: new Date(),
+          testerVerified: 'reverted',
+          testerVerifyNote: `REVERT REQUESTED: ${reason}`
+        }
+      },
+      { new: true }
+    );
+
+    if (!feedback) {
+      return res.status(404).json({ success: false, message: 'Feedback report not found.' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Revert request queued for AI Auto-Watcher.',
+      data: feedback
+    });
+  } catch (error) {
+    console.error('Error in requestRevert:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to queue revert request.',
       error: error.message
     });
   }

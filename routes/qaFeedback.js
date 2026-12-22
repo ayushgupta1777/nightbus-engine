@@ -35,6 +35,9 @@ router.get('/', qaFeedbackController.getAllFeedback);
 // Fetch next pending issue for autonomous resolution
 router.get('/next', qaFeedbackController.getNextPending);
 
+// Request revert/revoke of AI file changes for a resolved ticket
+router.post('/:id/revert', qaFeedbackController.requestRevert);
+
 // Fetch single report by ID
 router.get('/:id', qaFeedbackController.getFeedbackById);
 

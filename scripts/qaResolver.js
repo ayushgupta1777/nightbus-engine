@@ -3,11 +3,23 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execSync } = require('child_process');
 const mongoose = require('mongoose');
 
 // Determine workspace root and files
-const WORKSPACE_ROOT = path.resolve(__dirname, '../../..'); // a:/warrol
+const WORKSPACE_ROOT = path.resolve(__dirname, '../../..'); // e:/warrol
+const BUS_ROOT = path.resolve(__dirname, '../..'); // e:/warrol/bus
+const WEB_ROOT = path.join(BUS_ROOT, 'web');
+const ENGINE_ROOT = path.join(BUS_ROOT, 'nightbus-engine');
 const LOG_FILE_PATH = path.join(WORKSPACE_ROOT, 'QA_RESOLUTION_LOG.md');
+
+function getGitHeadHash(cwd) {
+  try {
+    return execSync('git rev-parse --short HEAD', { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
 
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const QaFeedback = require('../models/QaFeedback');
@@ -62,9 +74,14 @@ async function fetchFromApi(endpoint, pathSuffix = '', method = 'GET', body = nu
 
 async function getPendingIssues() {
   for (const ep of API_ENDPOINTS) {
-    const data = await fetchFromApi(ep, '?status=pending');
-    if (data && data.success && Array.isArray(data.data) && data.data.length > 0) {
-      return { source: ep, issues: data.data };
+    const [pendingRes, revertRes] = await Promise.all([
+      fetchFromApi(ep, '?status=pending'),
+      fetchFromApi(ep, '?status=revert_requested')
+    ]);
+    const listA = pendingRes && pendingRes.success && Array.isArray(pendingRes.data) ? pendingRes.data : [];
+    const listB = revertRes && revertRes.success && Array.isArray(revertRes.data) ? revertRes.data : [];
+    if (listA.length > 0 || listB.length > 0) {
+      return { source: ep, issues: [...listB, ...listA] };
     }
   }
 
@@ -73,7 +90,7 @@ async function getPendingIssues() {
       if (mongoose.connection.readyState === 0) {
         await mongoose.connect(process.env.MONGODB_URI, { useNewUrlParser: true, useUnifiedTopology: true });
       }
-      const issues = await QaFeedback.find({ status: 'pending' }).lean();
+      const issues = await QaFeedback.find({ status: { $in: ['pending', 'revert_requested'] } }).lean();
       return { source: 'local_mongo', issues };
     } catch {
       // Ignore
@@ -247,6 +264,7 @@ async function main() {
       const { issue } = await getIssueById(id);
       const issueData = issue || { _id: id, title: 'Resolved Ticket', description: notes, route: '/' };
       const filesModified = filesRaw ? filesRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const commitHash = getFlag('--commit', '') || getGitHeadHash(WEB_ROOT) || getGitHeadHash(ENGINE_ROOT);
       const routePath = issueData.route || '/';
       const computedScreenUrl = customScreenUrl || issueData.screenUrl || `https://ayushgupta1777.github.io/nightbus-dev${routePath.startsWith('/') ? routePath : `/${routePath}`}`;
 
@@ -257,6 +275,8 @@ async function main() {
       // 3. Archive as 'resolved' in DB (preserves QA history, sends completion email to support@nightbusjourney.com + tester)
       const result = await resolveIssueInDb(id, {
         status: 'resolved',
+        commitHash,
+        metadata: { ...(issueData.metadata || {}), ...(commitHash ? { commitHash } : {}) },
         aiUnderstanding: understanding || `AI analyzed ${issueData.screenName || 'screen'} (${routePath}) for ${issueData.userRole || 'customer'} flow and implemented the requested change.`,
         aiResultSummary: resultSummary,
         aiResolutionNotes: notes,
@@ -269,6 +289,59 @@ async function main() {
       } else {
         console.warn(`⚠️ Issue was logged to markdown, but DB status update failed.`);
       }
+    } else if (action === '--revert') {
+      const id = args[1];
+      if (!id) {
+        console.error('❌ Usage: node qaResolver.js --revert <id>');
+        process.exit(1);
+      }
+      const { issue } = await getIssueById(id);
+      if (!issue) {
+        console.error(`❌ Issue ${id} not found.`);
+        process.exit(1);
+      }
+      const targetId = issue.metadata?.targetTicketId || id;
+      const targetRes = targetId !== id ? await getIssueById(targetId) : { issue };
+      const targetIssue = targetRes.issue || issue;
+      const commitHash = issue.metadata?.targetCommitHash || targetIssue.commitHash || targetIssue.metadata?.commitHash || '';
+      const filesToRevert = issue.metadata?.filesToRevert?.length ? issue.metadata.filesToRevert : (targetIssue.filesModified || []);
+
+      console.log('\n============================================================');
+      console.log('↩️  QA REVERT DETAILS');
+      console.log('============================================================');
+      console.log(`Ticket ID     : ${id} (Target: ${targetId})`);
+      console.log(`Commit Hash   : ${commitHash || 'Not recorded (inspect git log manually)'}`);
+      console.log(`Files Changed : ${(filesToRevert || []).join(', ') || 'None recorded'}`);
+      console.log(`Reason        : ${issue.revertReason || issue.metadata?.revertReason || issue.description}`);
+
+      if (commitHash) {
+        try {
+          execSync(`git revert --no-edit ${commitHash}`, { cwd: WEB_ROOT, stdio: 'inherit' });
+          console.log(`✅ Git reverted commit ${commitHash} in web repo. Run lint, build & npm run deploy to publish clean state.`);
+        } catch (err) {
+          console.warn(`⚠️ Auto git revert hit conflict or commit missing in web repo: ${err.message}`);
+        }
+      }
+
+      const revertNote = `Reverted & cancelled AI changes${commitHash ? ` (commit ${commitHash})` : ''}. Reason: ${issue.revertReason || issue.metadata?.revertReason || 'QA requested revert'}`;
+      const patchRes = await resolveIssueInDb(targetId, {
+        status: 'resolved',
+        testerVerified: 'reopened',
+        testerVerifyNote: revertNote,
+        aiResultSummary: `⛔ REVERTED & REVOKED: ${revertNote}`,
+        sendEmail: false
+      });
+      if (targetId !== id) {
+        await resolveIssueInDb(id, {
+          status: 'resolved',
+          aiResultSummary: `✅ ${revertNote}`,
+          aiResolutionNotes: revertNote,
+          sendEmail: true
+        });
+      }
+      if (patchRes.success) {
+        console.log(`✅ Marked ticket ${targetId} as Reverted/Revoked in DB.`);
+      }
     } else {
       // Default: --next (Fetch next pending issue for AI resolution)
       const severityOrder = { critical: 1, high: 2, medium: 3, low: 4 };
@@ -280,6 +353,8 @@ async function main() {
       }
 
       pendingIssues.sort((a, b) => {
+        if (a.status === 'revert_requested' && b.status !== 'revert_requested') return -1;
+        if (b.status === 'revert_requested' && a.status !== 'revert_requested') return 1;
         const aSev = severityOrder[a.severity] || 3;
         const bSev = severityOrder[b.severity] || 3;
         if (aSev !== bSev) return aSev - bSev;
@@ -288,16 +363,22 @@ async function main() {
 
       const issue = pendingIssues[0];
       const targetFilePath = SCREEN_FILE_MAP[issue.screenName] || 'bus/web/src/screens/...';
+      const isRevert = issue.status === 'revert_requested' || issue.metadata?.actionType === 'revert';
 
       console.log('\n============================================================');
-      console.log('🤖 AI RESOLVER: NEXT PENDING QA TICKET');
+      console.log(isRevert ? '↩️  AI RESOLVER: URGENT QA REVERT REQUEST' : '🤖 AI RESOLVER: NEXT PENDING QA TICKET');
       console.log('============================================================');
       console.log(`Issue ID    : ${issue._id}`);
       console.log(`Title       : ${issue.title}`);
-      console.log(`Severity    : [${issue.severity.toUpperCase()}] | Type: ${issue.type}`);
+      console.log(`Severity    : [${issue.severity.toUpperCase()}] | Type: ${issue.type} | Status: ${issue.status}`);
       console.log(`Route       : ${issue.route}`);
       console.log(`Screen Name : ${issue.screenName}`);
       console.log(`Target File : ${targetFilePath}`);
+      if (isRevert) {
+        console.log(`Target ID   : ${issue.metadata?.targetTicketId || issue._id}`);
+        console.log(`Commit Hash : ${issue.metadata?.targetCommitHash || issue.commitHash || issue.metadata?.commitHash || 'Check git log'}`);
+        console.log(`Revert Files: ${(issue.metadata?.filesToRevert || issue.filesModified || []).join(', ') || 'See git commit'}`);
+      }
       console.log(`User Role   : ${issue.userRole} (Mode: ${issue.viewport?.mode || 'phone'})`);
       console.log(`Created At  : ${new Date(issue.createdAt).toLocaleString()}`);
       console.log(`Source DB   : ${source}`);
