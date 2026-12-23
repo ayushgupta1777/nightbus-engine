@@ -92,6 +92,20 @@ const yatraBookingSchema = new mongoose.Schema({
     enum: ['pending', 'paid', 'refunded'],
     default: 'pending'
   },
+  paymentMethod: {
+    type: String,
+    enum: ['wallet', 'razorpay', 'card', 'upi', 'online', 'cash'],
+    default: 'wallet'
+  },
+  razorpayOrderId: String,
+  razorpayPaymentId: {
+    type: String,
+    index: true
+  },
+  paymentId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Payment'
+  },
   transactionId: String,
 
   // Cancellation & Auto-Refund Tracking
@@ -110,6 +124,23 @@ const yatraBookingSchema = new mongoose.Schema({
     default: 0
   },
   cancelledPolicyName: String,
+  refundStatus: {
+    type: String,
+    enum: ['none', 'pending', 'initiated', 'processing', 'processed', 'completed', 'failed'],
+    default: 'none'
+  },
+  refundMethod: {
+    type: String,
+    enum: ['razorpay_original_source', 'wallet', 'razorpayx_payout', 'manual']
+  },
+  razorpayRefundId: String,
+  refundSpeed: String,
+  bankReferenceNumber: String,
+  refundProcessedAt: Date,
+  refundRecordId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Refund'
+  },
   partialRefundAmount: {
     type: Number,
     default: 0

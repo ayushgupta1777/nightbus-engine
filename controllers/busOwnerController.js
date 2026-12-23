@@ -1409,7 +1409,7 @@ exports.approveCancellation = async (req, res) => {
 
     const Journey = require('../models/Journey');
     const Segment = require('../models/Segment');
-    const Wallet = require('../models/Wallet');
+    const refundService = require('../services/refundService');
     const { sendNotification } = require('../utils/notifications');
 
     const booking = await Journey.findById(bookingId).populate('segments');
@@ -1421,7 +1421,7 @@ exports.approveCancellation = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Booking is not pending cancellation' });
     }
 
-    // Process the refund
+    // Process the refund (real Razorpay refund to bank/UPI when online paid, else Wallet)
     const refundAmount = booking.refundAmount || 0;
     
     booking.status = 'cancelled';
@@ -1433,25 +1433,46 @@ exports.approveCancellation = async (req, res) => {
       { status: 'cancelled' }
     );
 
+    let refundOutcome = null;
     if (refundAmount > 0) {
-      const transactionId = `RFD${Date.now()}${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-
-      await Wallet.atomicRefund(booking.customerId, refundAmount, {
-        transactionId,
-        reason: 'Owner approved cancellation',
-        bookingId: bookingId,
-        description: `Refund for approved cancellation #${bookingId.toString().slice(-6).toUpperCase()}`
+      refundOutcome = await refundService.processBookingRefund({
+        customerId: booking.customerId,
+        bookingModel: 'Journey',
+        bookingId: booking._id,
+        bookingRef: booking.bookingRef || `BK${booking._id.toString().slice(-6).toUpperCase()}`,
+        title: 'Bus Ticket Booking',
+        amount: refundAmount,
+        reason: 'customer_request',
+        razorpayPaymentId: booking.razorpayPaymentId,
+        razorpayOrderId: booking.razorpayOrderId,
+        paymentId: booking.paymentId,
+        notes: 'Owner approved cancellation'
       });
     }
 
+    const isGatewayRefund = refundOutcome?.refundMethod === 'razorpay_original_source';
     await sendNotification(booking.customerId, {
       title: 'Cancellation Approved',
-      body: `Your cancellation request was approved. ₹${refundAmount} has been refunded to your wallet.`,
+      body: isGatewayRefund
+        ? `Your cancellation was approved. ₹${refundAmount} refund initiated to your original Bank/UPI (${refundOutcome?.estimatedSettlementText || '5-7 business days'}).`
+        : `Your cancellation request was approved. ₹${refundAmount} has been refunded to your wallet.`,
       type: 'booking_cancelled',
-      data: { bookingId, refundAmount }
+      data: {
+        bookingId,
+        refundAmount,
+        refundStatus: refundOutcome?.status || 'none',
+        razorpayRefundId: refundOutcome?.gatewayRefId || null
+      }
     }).catch(err => console.log('Notification error:', err));
 
-    res.json({ success: true, message: 'Cancellation approved successfully' });
+    res.json({
+      success: true,
+      message: 'Cancellation approved successfully',
+      refund: refundOutcome?.refund || null,
+      refundStatus: refundOutcome?.status || 'none',
+      refundMethod: refundOutcome?.refundMethod || null,
+      estimatedSettlementText: refundOutcome?.estimatedSettlementText || null
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

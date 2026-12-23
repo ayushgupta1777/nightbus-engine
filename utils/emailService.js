@@ -195,8 +195,74 @@ const sendQaResolutionEmail = async (ticket, extraRecipients = []) => {
   });
 };
 
+const sendRefundStatusEmail = async ({
+  to,
+  customerName = 'Traveller',
+  bookingRef = '',
+  title = 'Booking',
+  amount = 0,
+  refundMethod = 'razorpay_original_source',
+  status = 'initiated',
+  refundId = '',
+  bankRef = '',
+  speed = 'normal',
+  etaText = '5-7 business days to original UPI / Bank account'
+}) => {
+  if (!to || !String(to).includes('@')) {
+    return { success: false, error: 'No customer email' };
+  }
+
+  const isCompleted = status === 'completed' || status === 'processed';
+  const isFailed = status === 'failed';
+  const isWallet = refundMethod === 'wallet';
+
+  const headline = isFailed
+    ? '⚠️ Refund Action Required'
+    : isCompleted
+      ? (isWallet ? '✅ Refund Credited to NightBus Wallet' : '✅ Refund Credited to Your Bank / UPI')
+      : '↩️ Refund Initiated to Original Payment Method';
+
+  const statusColor = isFailed ? '#dc2626' : isCompleted ? '#059669' : '#4f46e5';
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; max-width: 580px; background: #ffffff;">
+      <div style="background: ${statusColor}; color: #ffffff; padding: 16px 20px; border-radius: 10px;">
+        <h2 style="margin: 0; font-size: 18px;">${headline}</h2>
+        <p style="margin: 4px 0 0; font-size: 12px; opacity: 0.9;">Booking Ref: ${bookingRef || 'NightBus'} • ${title}</p>
+      </div>
+      <div style="margin-top: 16px; font-size: 14px; color: #0f172a;">
+        <p>Hi ${customerName},</p>
+        <p>${
+          isFailed
+            ? `We could not complete your refund of <strong>₹${amount}</strong> automatically. Our team has logged this and will retry or process it directly.`
+            : isCompleted
+              ? `Your refund of <strong>₹${amount}</strong> has been ${isWallet ? 'credited to your NightBus Wallet' : 'settled to your original UPI / Bank / Card account'}.`
+              : `Your cancellation is confirmed and a refund of <strong>₹${amount}</strong> has been initiated back to your original payment source (${speed === 'instant' || speed === 'optimum' ? 'Instant UPI/IMPS' : etaText}).`
+        }</p>
+      </div>
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-top: 12px; font-size: 13px; color: #334155;">
+        <div><strong>Refund Amount:</strong> ₹${amount}</div>
+        <div><strong>Destination:</strong> ${isWallet ? 'NightBus Wallet' : 'Original Bank / UPI / Card (via Razorpay)'}</div>
+        ${refundId ? `<div><strong>Gateway Refund ID:</strong> <code>${refundId}</code></div>` : ''}
+        ${bankRef ? `<div><strong>Bank / UPI Ref (RRN / ARN):</strong> <code>${bankRef}</code></div>` : ''}
+        <div><strong>Expected Credit Time:</strong> ${isCompleted ? 'Completed' : etaText}</div>
+      </div>
+      <p style="margin-top: 16px; font-size: 12px; color: #64748b;">Need help? Reply to this email or contact support@nightbusjourney.com with your Booking Ref.</p>
+    </div>
+  `;
+
+  return dispatchEmail({
+    to,
+    subject: `${headline} — ₹${amount} (${bookingRef || 'NightBus'})`,
+    text: `${headline}\nBooking: ${bookingRef} (${title})\nAmount: ₹${amount}\nRefund ID: ${refundId || 'N/A'}\nBank/UPI Ref: ${bankRef || 'Pending settlement'}\nETA: ${isCompleted ? 'Completed' : etaText}`,
+    html,
+    senderName: 'Night Bus Refunds'
+  });
+};
+
 module.exports = {
   sendOTP,
-  sendQaResolutionEmail
+  sendQaResolutionEmail,
+  sendRefundStatusEmail
 };
 

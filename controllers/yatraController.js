@@ -1,9 +1,11 @@
 // ==================== controllers/yatraController.js ====================
 const YatraPackage = require('../models/YatraPackage');
 const YatraBooking = require('../models/YatraBooking');
+const Payment = require('../models/Payment');
 const Bus = require('../models/Bus');
 const Wallet = require('../models/Wallet');
 const walletController = require('./walletController');
+const refundService = require('../services/refundService');
 const { calculateRefundBreakdown } = require('../utils/cancellationPolicies');
 const { sendNotification } = require('../utils/notifications');
 const mongoose = require('mongoose');
@@ -429,22 +431,34 @@ exports.cancelYatraByOwner = async (req, res) => {
     // Mass Refund
     for (const booking of bookings) {
       try {
-          await Wallet.atomicRefund(booking.customerId, booking.totalAmount, {
-            transactionId: `REFUND_YTR_CANCEL_${booking._id.toString().slice(-8)}`,
-          reason: req.body.reason || 'Cancelled by organizer',
-            description: `100% Refund for cancelled Yatra: ${pkg.title}`
-          });
+        const refundOutcome = await refundService.processBookingRefund({
+          customerId: booking.customerId,
+          bookingModel: 'YatraBooking',
+          bookingId: booking._id,
+          bookingRef: booking.bookingRef || `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+          title: pkg.title,
+          amount: booking.totalAmount,
+          reason: 'owner_cancelled',
+          razorpayPaymentId: booking.razorpayPaymentId,
+          razorpayOrderId: booking.razorpayOrderId,
+          paymentId: booking.paymentId,
+          notes: req.body.reason || 'Cancelled by organizer'
+        });
 
-          booking.status = 'cancelled';
-          booking.paymentStatus = 'refunded';
-          booking.cancellationDate = new Date();
-          booking.cancellationReason = req.body.reason || 'Cancelled by organizer';
-          booking.refundAmount = booking.totalAmount;
-          booking.refundPercent = 100;
-          booking.cancellationFee = 0;
-          await booking.save();
+        booking.status = 'cancelled';
+        booking.paymentStatus = refundOutcome.success ? 'refunded' : booking.paymentStatus;
+        booking.cancellationDate = new Date();
+        booking.cancellationReason = req.body.reason || 'Cancelled by organizer';
+        booking.refundAmount = booking.totalAmount;
+        booking.refundPercent = 100;
+        booking.cancellationFee = 0;
+        booking.refundStatus = refundOutcome.status || 'initiated';
+        booking.refundMethod = refundOutcome.refundMethod;
+        booking.razorpayRefundId = refundOutcome.gatewayRefId;
+        booking.bankReferenceNumber = refundOutcome.bankTransactionId;
+        await booking.save();
 
-          refundedCount++;
+        refundedCount++;
         totalRefunded += booking.totalAmount;
       } catch (err) {
         console.error(`Failed to refund booking ${booking._id}:`, err.message);
@@ -594,14 +608,29 @@ exports.decideBookingApproval = async (req, res) => {
 
     // Reject -> 100% Automatic Refund first
     let refundAmount = 0;
+    let refundOutcome = null;
     if (booking.paymentStatus === 'paid' && booking.totalAmount > 0) {
       refundAmount = booking.totalAmount;
-      await Wallet.atomicRefund(booking.customerId, refundAmount, {
-        transactionId: `REFUND_YTR_REJ_${booking._id.toString().slice(-8)}_${Date.now().toString().slice(-4)}`,
-        reason: reason || 'Rejected by Bus Owner',
-        description: `100% Refund — Yatra request rejected: ${pkg.title}`
+      refundOutcome = await refundService.processBookingRefund({
+        customerId: booking.customerId,
+        bookingModel: 'YatraBooking',
+        bookingId: booking._id,
+        bookingRef: booking.bookingRef || `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+        title: pkg.title,
+        amount: refundAmount,
+        reason: 'owner_rejected',
+        razorpayPaymentId: booking.razorpayPaymentId,
+        razorpayOrderId: booking.razorpayOrderId,
+        paymentId: booking.paymentId,
+        notes: reason || 'Rejected by Bus Owner'
       });
-      booking.paymentStatus = 'refunded';
+      if (refundOutcome.success) {
+        booking.paymentStatus = 'refunded';
+      }
+      booking.refundStatus = refundOutcome.status;
+      booking.refundMethod = refundOutcome.refundMethod;
+      booking.razorpayRefundId = refundOutcome.gatewayRefId;
+      booking.bankReferenceNumber = refundOutcome.bankTransactionId;
     }
 
     booking.status = 'rejected';
@@ -623,16 +652,26 @@ exports.decideBookingApproval = async (req, res) => {
       await pkgDoc.save();
     }
 
+    const isGatewayRefund = refundOutcome?.refundMethod === 'razorpay_original_source';
     try {
       await sendNotification(booking.customerId, {
         title: 'Yatra Booking Declined — Full Refund Issued',
         body: refundAmount > 0
-          ? `Your request for ${pkg.title} was declined. ₹${refundAmount} has been refunded 100% to your wallet.`
+          ? (isGatewayRefund
+              ? `Your request for ${pkg.title} was declined. ₹${refundAmount} (100%) refund initiated to your original Bank/UPI (${refundOutcome?.estimatedSettlementText || '5-7 business days'}).`
+              : `Your request for ${pkg.title} was declined. ₹${refundAmount} has been refunded 100% to your wallet.`)
           : `Your request for ${pkg.title} was declined by the operator.`,
         type: 'yatra_approval',
         referenceId: booking._id,
         referenceType: 'system',
-        data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: 'rejected', refundAmount }
+        data: {
+          bookingId: booking._id.toString(),
+          packageId: pkg._id.toString(),
+          status: 'rejected',
+          refundAmount,
+          refundStatus: refundOutcome?.status || 'none',
+          razorpayRefundId: refundOutcome?.gatewayRefId || null
+        }
       });
     } catch (notifErr) {
       console.warn('Rejection notification warning:', notifErr.message);
@@ -641,8 +680,15 @@ exports.decideBookingApproval = async (req, res) => {
     return res.json({
       success: true,
       refundAmount,
+      refundStatus: refundOutcome?.status || 'none',
+      refundMethod: refundOutcome?.refundMethod || null,
+      razorpayRefundId: refundOutcome?.gatewayRefId || null,
+      estimatedSettlementText: refundOutcome?.estimatedSettlementText || null,
+      refund: refundOutcome?.refund || null,
       message: refundAmount > 0
-        ? `Booking rejected. 100% refund (₹${refundAmount}) credited to customer wallet.`
+        ? (isGatewayRefund
+            ? `Booking rejected. ₹${refundAmount} refund initiated to customer Bank/UPI (${refundOutcome?.gatewayRefId}).`
+            : `Booking rejected. 100% refund (₹${refundAmount}) credited to customer wallet.`)
         : 'Booking rejected and seats released.',
       data: booking
     });
@@ -798,6 +844,10 @@ exports.bookPackage = async (req, res) => {
     const initialStatus = confirmationMode === 'manual' ? 'pending_approval' : 'confirmed';
 
     // 3. Create Booking Record
+    const normalizedPaymentMethod = ['card', 'upi', 'razorpay', 'online'].includes(paymentMethod)
+      ? 'razorpay'
+      : (paymentMethod === 'cash' ? 'cash' : 'wallet');
+
     const booking = new YatraBooking({
       packageId,
       customerId,
@@ -813,19 +863,20 @@ exports.bookPackage = async (req, res) => {
       cancellationPolicyId: pkg.cancellationPolicyId || 'pol_pilgrim_easy',
       status: initialStatus,
       paymentStatus: 'pending',
+      paymentMethod: normalizedPaymentMethod,
       idempotencyKey
     });
 
     // 4. Payment Processing (with Rollback Safety)
     try {
-      if (paymentMethod === 'card' || paymentMethod === 'upi' || paymentMethod === 'razorpay') {
+      if (['card', 'upi', 'razorpay', 'online'].includes(paymentMethod)) {
         const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
         if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-          throw new Error('Missing Razorpay signature details');
+          throw new Error('Missing Razorpay order or signature details');
         }
 
         const crypto = require('crypto');
-        const body = razorpay_order_id + "|" + razorpay_payment_id;
+        const body = razorpay_order_id + '|' + razorpay_payment_id;
         const expectedSignature = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
           .update(body.toString())
           .digest('hex');
@@ -833,6 +884,20 @@ exports.bookPackage = async (req, res) => {
         if (expectedSignature !== razorpay_signature) {
           throw new Error('Invalid payment signature from Razorpay');
         }
+
+        booking.razorpayOrderId = razorpay_order_id;
+        booking.razorpayPaymentId = razorpay_payment_id;
+
+        const paymentDoc = await Payment.create({
+          userId: customerId,
+          amount: totalAmount,
+          method: paymentMethod === 'upi' ? 'upi' : 'card',
+          gateway: 'razorpay',
+          status: 'captured',
+          gatewayId: razorpay_payment_id,
+          orderId: razorpay_order_id
+        });
+        booking.paymentId = paymentDoc._id;
 
         await Wallet.atomicCredit(customerId, totalAmount, {
           transactionId: `YTR_DEP_${booking._id.toString()}`,
@@ -849,7 +914,7 @@ exports.bookPackage = async (req, res) => {
       });
 
       booking.paymentStatus = 'paid';
-      booking.transactionId = `YTR_${booking._id.toString().slice(-8).toUpperCase()}`;
+      booking.transactionId = booking.razorpayPaymentId || `YTR_${booking._id.toString().slice(-8).toUpperCase()}`;
       await booking.save();
 
       // Update package revenue (seat is already incremented)
@@ -1081,14 +1146,40 @@ exports.cancelBooking = async (req, res) => {
         const refundPercent = breakdown.refundPercent;
         const cancelledPolicyName = breakdown.policy?.name || 'Standard Policy';
 
-        // Process wallet refund BEFORE updating booking status (fail loud if wallet credit fails)
+        // Process refund to Original Bank/UPI via Razorpay (if online paid) or Wallet BEFORE mutating seats
+        let refundOutcome = null;
         if (refundAmount > 0 && booking.paymentStatus === 'paid') {
-          const txnSuffix = isPartialCancel ? `PART_${Date.now().toString().slice(-6)}` : 'FULL';
-          await Wallet.atomicRefund(booking.customerId, refundAmount, {
-            transactionId: `REFUND_YTR_${booking._id.toString().slice(-8)}_${txnSuffix}`,
-            reason: reason || 'Customer cancelled',
-            description: `${isPartialCancel ? 'Partial refund' : 'Refund'} (${refundPercent}%) for cancelled Yatra: ${pkg?.title || 'Yatra Package'}`
+          refundOutcome = await refundService.processBookingRefund({
+            customerId: booking.customerId,
+            bookingModel: 'YatraBooking',
+            bookingId: booking._id,
+            bookingRef: booking.bookingRef || `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+            title: pkg?.title || 'Yatra Package',
+            amount: refundAmount,
+            reason: 'customer_request',
+            razorpayPaymentId: booking.razorpayPaymentId,
+            razorpayOrderId: booking.razorpayOrderId,
+            paymentId: booking.paymentId,
+            notes: reason || (isPartialCancel ? `Partial cancellation (${seatsToCancel} member(s))` : 'Customer cancelled Yatra')
           });
+
+          if (!refundOutcome.success) {
+            return res.status(502).json({
+              success: false,
+              message: `Cancellation refund failed at payment gateway: ${refundOutcome.error || 'Please try again'}`,
+              refund: refundOutcome.refund || null
+            });
+          }
+
+          booking.refundStatus = refundOutcome.status;
+          booking.refundMethod = refundOutcome.refundMethod;
+          booking.razorpayRefundId = refundOutcome.gatewayRefId;
+          booking.refundSpeed = refundOutcome.speedProcessed;
+          booking.bankReferenceNumber = refundOutcome.bankTransactionId;
+          booking.refundRecordId = refundOutcome.refund?._id;
+          if (refundOutcome.status === 'completed') {
+            booking.refundProcessedAt = new Date();
+          }
         }
 
     if(isPartialCancel) {
@@ -1150,16 +1241,25 @@ exports.cancelBooking = async (req, res) => {
             await yatraPkg.save();
           }
 
+          const isGatewayRefund = refundOutcome?.refundMethod === 'razorpay_original_source';
           try {
             await sendNotification(booking.customerId, {
               title: isPartialCancel ? 'Yatra Partial Cancellation Processed' : 'Yatra Booking Cancelled',
               body: refundAmount > 0
-                ? `₹${refundAmount} (${refundPercent}%) refunded to your wallet for ${pkg?.title || 'Yatra'}.`
+                ? (isGatewayRefund
+                    ? `₹${refundAmount} (${refundPercent}%) refund ${refundOutcome.status === 'completed' ? 'credited' : 'initiated'} to your original Bank/UPI for ${pkg?.title || 'Yatra'}.`
+                    : `₹${refundAmount} (${refundPercent}%) refunded to your wallet for ${pkg?.title || 'Yatra'}.`)
                 : `Cancellation completed for ${pkg?.title || 'Yatra'} (${cancelledPolicyName}).`,
               type: 'yatra_cancelled',
               referenceId: booking._id,
               referenceType: 'system',
-              data: { bookingId: booking._id.toString(), refundAmount, isPartialCancel }
+              data: {
+                bookingId: booking._id.toString(),
+                refundAmount,
+                isPartialCancel,
+                refundStatus: refundOutcome?.status || 'none',
+                razorpayRefundId: refundOutcome?.gatewayRefId || null
+              }
             });
           } catch (notifErr) {
             console.warn('Yatra cancel notification warning:', notifErr.message);
@@ -1174,8 +1274,16 @@ exports.cancelBooking = async (req, res) => {
             cancellationFee,
             refundPercent,
             policyName: cancelledPolicyName,
+            refund: refundOutcome?.refund || null,
+            refundStatus: refundOutcome?.status || 'none',
+            refundMethod: refundOutcome?.refundMethod || null,
+            razorpayRefundId: refundOutcome?.gatewayRefId || null,
+            bankTransactionId: refundOutcome?.bankTransactionId || null,
+            estimatedSettlementText: refundOutcome?.estimatedSettlementText || null,
             message: refundAmount > 0
-                ? `${isPartialCancel ? `${seatsToCancel} member(s) removed` : 'Booking cancelled'}. ₹${refundAmount} (${refundPercent}%) refunded to your wallet.`
+                ? (isGatewayRefund
+                    ? `${isPartialCancel ? `${seatsToCancel} member(s) removed` : 'Booking cancelled'}. ₹${refundAmount} (${refundPercent}%) refund ${refundOutcome.status === 'completed' ? 'credited' : 'initiated'} to your original Bank/UPI (${refundOutcome.estimatedSettlementText || '5-7 business days'}).`
+                    : `${isPartialCancel ? `${seatsToCancel} member(s) removed` : 'Booking cancelled'}. ₹${refundAmount} (${refundPercent}%) refunded to your wallet.`)
                 : `${isPartialCancel ? `${seatsToCancel} member(s) removed` : 'Booking cancelled'}. No refund applicable under ${cancelledPolicyName}.`
           });
         } catch (error) {

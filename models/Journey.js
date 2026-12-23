@@ -44,8 +44,10 @@ const journeySchema = new mongoose.Schema({
   },
   paymentMethod: {
     type: String,
-    enum: ['wallet', 'card', 'upi', 'cashfree', 'cash']
+    enum: ['wallet', 'card', 'upi', 'cashfree', 'cash', 'razorpay', 'online']
   },
+  razorpayPaymentId: String,
+  razorpayOrderId: String,
   paymentStatus: {
     type: String,
     enum: ['pending', 'completed', 'failed', 'refunded'],
@@ -58,8 +60,20 @@ const journeySchema = new mongoose.Schema({
   refundPercentage: Number,
   refundStatus: {
     type: String,
-    enum: ['none', 'pending', 'processed', 'failed'],
+    enum: ['none', 'pending', 'initiated', 'processing', 'processed', 'completed', 'failed'],
     default: 'none'
+  },
+  refundMethod: {
+    type: String,
+    enum: ['razorpay_original_source', 'wallet', 'razorpayx_payout', 'manual']
+  },
+  razorpayRefundId: String,
+  refundSpeed: String,
+  bankReferenceNumber: String,
+  refundProcessedAt: Date,
+  refundRecordId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Refund'
   },
   // Metadata
   deviceInfo: {

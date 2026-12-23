@@ -90,6 +90,8 @@ exports.finalizeBooking = async ({
             taxes,
             bookingDate: new Date(),
             paymentMethod,
+            razorpayPaymentId: razorpay_order_id !== 'WALLET_PAYMENT' ? razorpay_payment_id : undefined,
+            razorpayOrderId: razorpay_order_id !== 'WALLET_PAYMENT' ? razorpay_order_id : undefined,
             promoCode,
             discountAmount,
             status: 'confirmed',

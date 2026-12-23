@@ -1,7 +1,7 @@
 // ==================== server/services/autoCancelService.js ====================
 const Segment = require('../models/Segment');
 const Journey = require('../models/Journey');
-const Wallet = require('../models/Wallet');
+const refundService = require('./refundService');
 const { sendNotification } = require('../utils/notifications');
 
 /**
@@ -43,30 +43,43 @@ const autoCancelStaleBookings = async () => {
             await journey.save();
           }
 
-          // 4. Refund to wallet
+          // 4. Refund to original Bank/UPI (Razorpay) or Wallet
           const refundAmount = segment.totalAmount;
+          let refundOutcome = null;
           if (refundAmount > 0) {
             try {
-              // Perform atomic refund
-              await Wallet.atomicRefund(segment.customerId, refundAmount, {
-                transactionId: `ACRFD${Date.now()}`,
-                reason: `Auto-refund for booking #${journey.bookingRef}`,
+              refundOutcome = await refundService.processBookingRefund({
+                customerId: segment.customerId,
+                bookingModel: 'Journey',
                 bookingId: journey._id,
-                description: `Auto-cancellation refund: Owner did not take action`
+                bookingRef: journey.bookingRef,
+                title: `Bus ${segment.fromStop?.name || ''} Trip`,
+                amount: refundAmount,
+                reason: 'auto_cancelled',
+                razorpayPaymentId: journey.razorpayPaymentId,
+                razorpayOrderId: journey.razorpayOrderId,
+                paymentId: journey.paymentId,
+                notes: `Auto-refund for booking #${journey.bookingRef}: Owner did not respond`
               });
-            } catch (walletError) {
-              console.error(`[AUTO-CANCEL] Refund failed for User ${segment.customerId}:`, walletError.message);
+            } catch (refundErr) {
+              console.error(`[AUTO-CANCEL] Refund failed for User ${segment.customerId}:`, refundErr.message);
             }
           }
 
           // 5. Notify customer
+          const isGateway = refundOutcome?.refundMethod === 'razorpay_original_source';
           await sendNotification(segment.customerId, {
             title: 'Booking Auto-Cancelled ⚠️',
-            body: `Your booking for ${segment.fromStop.name} was auto-cancelled as the owner didn't respond. ${refundAmount > 0 ? 'Full refund processed to your wallet.' : ''}`,
+            body: `Your booking for ${segment.fromStop.name} was auto-cancelled as the owner didn't respond. ${
+              refundAmount > 0
+                ? (isGateway ? `Full ₹${refundAmount} refund initiated to your original Bank/UPI.` : `Full ₹${refundAmount} refund processed to your wallet.`)
+                : ''
+            }`,
             type: 'system_alert',
             data: {
               journeyId: journey._id,
-              screen: 'BookingDetails'
+              screen: 'BookingDetails',
+              refundStatus: refundOutcome?.status || 'none'
             }
           }).catch(err => console.warn('⚠️ Notification failed:', err.message));
         }

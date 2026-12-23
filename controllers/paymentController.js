@@ -2,6 +2,8 @@ const crypto = require('crypto');
 const PaymentOrder = require('../models/PaymentOrder');
 const bookingService = require('../services/bookingService');
 const Payment = require('../models/Payment');
+const Refund = require('../models/Refund');
+const refundService = require('../services/refundService');
 const Razorpay = require('razorpay');
 
 // Initialize Razorpay
@@ -106,6 +108,12 @@ exports.handleWebhook = async (req, res) => {
       });
 
       console.log(`[WEBHOOK] Successfully processed order: ${orderId}`);
+    } else if (['refund.created', 'refund.processed', 'refund.failed', 'refund.speed_changed'].includes(event)) {
+      const refundEntity = req.body.payload?.refund?.entity;
+      if (refundEntity) {
+        const result = await refundService.handleRazorpayRefundWebhook(event, refundEntity);
+        console.log(`[WEBHOOK] Refund event ${event} handled:`, result);
+      }
     }
 
     res.json({ status: 'ok' });
@@ -113,6 +121,107 @@ exports.handleWebhook = async (req, res) => {
     console.error('[WEBHOOK ERROR]', error);
     res.status(500).json({ success: false, message: error.message });
   }
+};
+
+/**
+ * List current customer's refund records
+ */
+exports.getMyRefunds = async (req, res) => {
+  try {
+    const userId = req.userId || req.user?._id || req.user?.id;
+    const refunds = await Refund.find({ customerId: userId })
+      .sort({ createdAt: -1 })
+      .limit(50);
+    res.json({ success: true, data: refunds });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Get and live-sync a specific refund status from Razorpay
+ */
+exports.getRefundStatus = async (req, res) => {
+  try {
+    const userId = req.userId || req.user?._id || req.user?.id;
+    const { refundId } = req.params;
+    const mongoose = require('mongoose');
+
+    const query = mongoose.Types.ObjectId.isValid(refundId)
+      ? { _id: refundId }
+      : { gatewayRefId: refundId };
+
+    let refundDoc = await Refund.findOne(query);
+    if (!refundDoc) {
+      return res.status(404).json({ success: false, message: 'Refund record not found' });
+    }
+    if (String(refundDoc.customerId) !== String(userId) && req.user?.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    if (refundDoc.refundMethod === 'razorpay_original_source' && refundDoc.status !== 'completed') {
+      try {
+        refundDoc = await refundService.syncRazorpayRefundStatus(refundDoc);
+      } catch (syncErr) {
+        console.warn('[REFUND STATUS SYNC WARN]', syncErr.message);
+      }
+    }
+
+    res.json({ success: true, data: refundDoc });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Live-sync refund status for a specific booking (yatra or bus)
+ */
+exports.syncBookingRefund = async (req, res) => {
+  try {
+    const userId = req.userId || req.user?._id || req.user?.id;
+    const { bookingType, bookingId } = req.params;
+    const bookingModel = bookingType === 'yatra' ? 'YatraBooking' : 'Journey';
+
+    let refundDoc = await Refund.findOne({ bookingModel, bookingId }).sort({ createdAt: -1 });
+    if (!refundDoc) {
+      return res.status(404).json({ success: false, message: 'No refund record found for this booking yet' });
+    }
+    if (String(refundDoc.customerId) !== String(userId) && req.user?.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    if (refundDoc.refundMethod === 'razorpay_original_source') {
+      try {
+        refundDoc = await refundService.syncRazorpayRefundStatus(refundDoc);
+      } catch (syncErr) {
+        console.warn('[BOOKING REFUND SYNC WARN]', syncErr.message);
+      }
+    }
+
+    res.json({ success: true, data: refundDoc });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Report gateway configuration readiness (no secret values exposed)
+ */
+exports.getGatewayCapabilities = async (req, res) => {
+  const keyId = process.env.RAZORPAY_KEY_ID || '';
+  const mode = keyId.startsWith('rzp_live_') ? 'live' : keyId.startsWith('rzp_test_') ? 'test' : 'unconfigured';
+  res.json({
+    success: true,
+    data: {
+      provider: 'razorpay',
+      mode,
+      hasKeySecret: Boolean(process.env.RAZORPAY_KEY_SECRET),
+      hasWebhookSecret: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET),
+      hasRazorpayXPayouts: Boolean(process.env.RAZORPAYX_KEY_ID && process.env.RAZORPAYX_ACCOUNT_NUMBER),
+      refundsSupported: Boolean(keyId && process.env.RAZORPAY_KEY_SECRET),
+      instantRefundAttemptEnabled: true
+    }
+  });
 };
 
 /**

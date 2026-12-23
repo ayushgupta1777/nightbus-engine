@@ -54,12 +54,31 @@ async function simulateGateway(amount, method) {
 
 /**
  * refundPayment
- * Process refund via gateway
+ * Process real Razorpay refund via gateway when Razorpay keys are set
  */
-exports.refundPayment = async (paymentId, amount) => {
+exports.refundPayment = async (paymentId, amount, notes = {}) => {
     console.log(`↩️ Refund initiated for payment: ${paymentId}, Amount: ₹${amount}`);
 
-    // Simulate refund
+    if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET && /^pay_/i.test(String(paymentId || ''))) {
+        const Razorpay = require('razorpay');
+        const razorpay = new Razorpay({
+            key_id: process.env.RAZORPAY_KEY_ID,
+            key_secret: process.env.RAZORPAY_KEY_SECRET
+        });
+        const rzpRefund = await razorpay.payments.refund(paymentId, {
+            amount: Math.round(Number(amount) * 100),
+            speed: 'optimum',
+            notes
+        });
+        return {
+            success: true,
+            refundId: rzpRefund.id,
+            status: rzpRefund.status,
+            speedProcessed: rzpRefund.speed_processed || rzpRefund.speed_requested,
+            acquirerData: rzpRefund.acquirer_data || {}
+        };
+    }
+
     return {
         success: true,
         refundId: `ref_${uuidv4()}`,
