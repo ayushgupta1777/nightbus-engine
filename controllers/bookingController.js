@@ -9,6 +9,7 @@ const Route = require('../models/Route');
 const { sendNotification } = require('../utils/notifications');
 const { processPayment } = require('../utils/payment');
 const bookingService = require('../services/bookingService');
+const refundService = require('../services/refundService');
 const SeatLock = require('../models/SeatLock');
 
 /**
@@ -301,10 +302,10 @@ exports.cancelBooking = async (req, res) => {
       });
     }
 
-    if (booking.status === 'cancellation_requested') {
+    if (['cancelled', 'cancellation_requested'].includes(booking.status)) {
       return res.status(400).json({
         success: false,
-        message: 'Cancellation already requested'
+        message: booking.status === 'cancelled' ? 'Booking already cancelled' : 'Cancellation already requested'
       });
     }
 
@@ -315,43 +316,114 @@ exports.cancelBooking = async (req, res) => {
       });
     }
 
-    const { amount: refundAmount, percentage: refundPercentage } = booking.calculateRefund();
+    const {
+      amount: refundAmount,
+      percentage: refundPercentage,
+      fee: cancellationFee = 0,
+      policyName = 'Flexi Saver Multi-Tier Policy'
+    } = booking.calculateRefund();
 
-    // Auto-approve if 100% refund (e.g. > 24 hours)? 
-    // The user didn't give explicit instructions, I'll default to manual approval for everything as per the plan's fallback.
-    booking.status = 'cancellation_requested';
-    booking.cancellationReason = reason;
+    let refundOutcome = null;
+    if (refundAmount > 0 && ['completed', 'paid'].includes(booking.paymentStatus)) {
+      refundOutcome = await refundService.processBookingRefund({
+        customerId: booking.customerId,
+        bookingModel: 'Journey',
+        bookingId: booking._id,
+        bookingRef: booking.bookingRef || `BK${booking._id.toString().slice(-6).toUpperCase()}`,
+        title: 'Bus Ticket Booking',
+        amount: refundAmount,
+        reason: 'customer_request',
+        razorpayPaymentId: booking.razorpayPaymentId,
+        razorpayOrderId: booking.razorpayOrderId,
+        paymentId: booking.paymentId,
+        notes: reason || 'Passenger cancelled bus booking'
+      });
+
+      if (!refundOutcome.success) {
+        return res.status(502).json({
+          success: false,
+          message: `Refund failed at payment gateway: ${refundOutcome.error || 'Please try again'}`,
+          refund: refundOutcome.refund || null
+        });
+      }
+    }
+
+    booking.status = 'cancelled';
+    booking.cancellationReason = reason || 'Passenger requested cancellation';
     booking.cancellationDate = new Date();
     booking.refundAmount = refundAmount;
     booking.refundPercentage = refundPercentage;
+    booking.cancellationFee = cancellationFee;
+    booking.cancelledPolicyName = policyName;
+    if (refundOutcome) {
+      if (refundOutcome.success && refundAmount > 0) booking.paymentStatus = 'refunded';
+      booking.refundStatus = refundOutcome.status;
+      booking.refundMethod = refundOutcome.refundMethod;
+      booking.razorpayRefundId = refundOutcome.gatewayRefId;
+      booking.refundSpeed = refundOutcome.speedProcessed;
+      booking.bankReferenceNumber = refundOutcome.bankTransactionId;
+      booking.refundRecordId = refundOutcome.refund?._id;
+      if (refundOutcome.status === 'completed') booking.refundProcessedAt = new Date();
+    }
     await booking.save();
 
     await Segment.updateMany(
       { journeyId: bookingId },
-      { status: 'cancellation_requested' }
+      { status: 'cancelled' }
     );
 
-    // Notify the owner
+    const isGatewayRefund = refundOutcome?.refundMethod === 'razorpay_original_source';
+    // Notify the owner and customer
     try {
+      await sendNotification(booking.customerId, {
+        title: 'Bus Ticket Cancelled',
+        body: refundAmount > 0
+          ? (isGatewayRefund
+              ? `₹${refundAmount} (${refundPercentage}%) refund ${refundOutcome.status === 'completed' ? 'credited' : 'initiated'} to your original Bank/UPI.`
+              : `₹${refundAmount} (${refundPercentage}%) refunded to your NightBus Wallet.`)
+          : `Ticket cancelled under ${policyName}. No refund applicable.`,
+        type: 'booking_cancelled',
+        data: {
+          bookingId: booking._id,
+          refundAmount,
+          refundStatus: refundOutcome?.status || 'none',
+          razorpayRefundId: refundOutcome?.gatewayRefId || null
+        }
+      });
+
       if (booking.segments && booking.segments.length > 0) {
          const firstSegment = booking.segments[0];
          const bus = await Bus.findById(firstSegment.busId);
          if (bus && bus.ownerId) {
              await sendNotification(bus.ownerId, {
-               title: 'New Cancellation Request',
-               body: `A passenger has requested to cancel their booking for Seat ${firstSegment.seatNumber}.`,
-               type: 'cancellation_request',
+               title: 'Seat Cancelled by Passenger',
+               body: `Seat ${firstSegment.seatNumber} booking was cancelled (${refundPercentage}% refund under policy). Seat is now available.`,
+               type: 'booking_cancelled',
                data: { bookingId: booking._id }
              });
          }
       }
     } catch (err) {
-      console.log('Failed to notify owner about cancellation request', err);
+      console.log('Notification note on bus cancel:', err.message);
     }
 
     res.json({
       success: true,
-      message: 'Cancellation requested successfully. Waiting for bus owner approval.',
+      message: refundAmount > 0
+        ? (isGatewayRefund
+            ? `Ticket cancelled. ₹${refundAmount} (${refundPercentage}%) refund ${refundOutcome.status === 'completed' ? 'credited' : 'initiated'} to original Bank/UPI (${refundOutcome.estimatedSettlementText || '5-7 business days'}).`
+            : `Ticket cancelled. ₹${refundAmount} (${refundPercentage}%) refunded to your wallet.`)
+        : `Ticket cancelled under ${policyName}. No refund applicable.`,
+      refundAmount,
+      cancellationFee,
+      refundPercent: refundPercentage,
+      policyName,
+      refund: refundOutcome?.refund || null,
+      refundStatus: refundOutcome?.status || 'none',
+      refundMethod: refundOutcome?.refundMethod || null,
+      razorpayRefundId: refundOutcome?.gatewayRefId || null,
+      bankTransactionId: refundOutcome?.bankTransactionId || null,
+      estimatedSettlementText: refundOutcome?.estimatedSettlementText || null,
       booking: {
         id: booking._id,
         status: booking.status,

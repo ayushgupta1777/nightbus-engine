@@ -56,6 +56,15 @@ const journeySchema = new mongoose.Schema({
   // Cancellation details
   cancellationDate: Date,
   cancellationReason: String,
+  cancellationPolicyId: {
+    type: String,
+    default: 'pol_flex_standard'
+  },
+  cancelledPolicyName: String,
+  cancellationFee: {
+    type: Number,
+    default: 0
+  },
   refundAmount: Number,
   refundPercentage: Number,
   refundStatus: {
@@ -126,32 +135,28 @@ journeySchema.methods.canBeCancelled = function() {
 };
 
 journeySchema.methods.calculateRefund = function() {
-  // Get first segment's travel date
   if (!this.segments || this.segments.length === 0) {
-    return { amount: 0, percentage: 0 };
+    return { amount: 0, percentage: 0, fee: 0, policyName: 'Standard Policy' };
   }
-  
-  // Assuming segments are populated
+
+  const { calculateRefundBreakdown } = require('../utils/cancellationPolicies');
   const firstSegment = this.segments[0];
-  const travelDate = new Date(firstSegment.travelDate);
-  const now = new Date();
-  const hoursUntilTravel = (travelDate - now) / (1000 * 60 * 60);
-  
-  if (hoursUntilTravel < 2) {
-    return { amount: 0, percentage: 0, reason: 'Less than 2 hours before travel' };
-  } else if (hoursUntilTravel < 24) {
-    return { 
-      amount: this.totalAmount * 0.5, 
-      percentage: 50,
-      reason: 'Less than 24 hours before travel'
-    };
-  } else {
-    return { 
-      amount: this.totalAmount, 
-      percentage: 100,
-      reason: 'More than 24 hours before travel'
-    };
-  }
+  const breakdown = calculateRefundBreakdown({
+    policyId: this.cancellationPolicyId || 'pol_flex_standard',
+    totalAmount: this.totalAmount || 0,
+    departureDate: firstSegment.travelDate || this.bookingDate || this.createdAt,
+    departureTime: firstSegment.departureTime || '21:30',
+    cancellationDate: new Date(),
+    defaultPolicyId: 'pol_flex_standard'
+  });
+
+  return {
+    amount: breakdown.refundAmount,
+    percentage: breakdown.refundPercent,
+    fee: breakdown.cancellationFee,
+    policyName: breakdown.policy?.name || 'Flexi Saver Multi-Tier Policy',
+    reason: breakdown.matchedSlab?.label || 'Policy slab calculation'
+  };
 };
 
 module.exports = mongoose.model('Journey', journeySchema);

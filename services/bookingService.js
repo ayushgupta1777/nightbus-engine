@@ -30,7 +30,7 @@ exports.finalizeBooking = async ({
     try {
         console.log(`[BOOKING SERVICE] Finalizing booking for user: ${userId} (Sessions: ${!!session})`);
 
-        const { segments, totalAmount, platformFee, taxes, paymentMethod, promoCode } = bookingData;
+        const { segments, totalAmount, platformFee, taxes, paymentMethod, promoCode, cancellationPolicyId } = bookingData;
         const { razorpay_payment_id, razorpay_order_id } = paymentDetails;
 
         // 1. Idempotency Check: See if this payment_id has already been used
@@ -90,6 +90,7 @@ exports.finalizeBooking = async ({
             taxes,
             bookingDate: new Date(),
             paymentMethod,
+            cancellationPolicyId: cancellationPolicyId || 'pol_flex_standard',
             razorpayPaymentId: razorpay_order_id !== 'WALLET_PAYMENT' ? razorpay_payment_id : undefined,
             razorpayOrderId: razorpay_order_id !== 'WALLET_PAYMENT' ? razorpay_order_id : undefined,
             promoCode,
