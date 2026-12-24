@@ -1189,8 +1189,11 @@ exports.cancelBooking = async (req, res) => {
       if (booking.status === 'cancelled' || booking.status === 'rejected') {
         return res.status(400).json({ success: false, message: `Booking is already ${booking.status}` });
       }
-      if (booking.status === 'completed') {
-        return res.status(400).json({ success: false, message: 'Cannot cancel a completed trip' });
+      if (booking.status === 'completed' || booking.isBoarded) {
+        return res.status(400).json({ success: false, message: 'Cannot cancel a boarded or completed booking' });
+      }
+      if (['completed', 'in_progress'].includes(booking.packageId?.status)) {
+        return res.status(400).json({ success: false, message: `Cannot cancel because tour is already ${booking.packageId.status.replace('_', ' ')}` });
       }
 
       const pkg = booking.packageId;
