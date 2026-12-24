@@ -90,7 +90,7 @@ exports.processBookingRefund = async ({
   razorpayOrderId = null,
   paymentId = null,
   notes = '',
-  preferInstant = true
+  preferInstant = process.env.RAZORPAY_INSTANT_REFUND === 'true'
 }) => {
   const numericAmount = Math.round(Number(amount || 0) * 100) / 100;
   if (!numericAmount || numericAmount <= 0) {
@@ -175,9 +175,9 @@ exports.processBookingRefund = async ({
         rzpRefund = await rzp.payments.refund(effectivePaymentId, refundPayload);
       } catch (optimumErr) {
         const errMsg = optimumErr?.error?.description || optimumErr?.message || '';
-        // Fallback to normal speed if Instant Refunds (optimum) isn't activated on merchant dashboard
-        if (requestedSpeed === 'optimum' && /optimum|instant|speed|not enabled|unsupported/i.test(errMsg)) {
-          console.warn('[REFUND] Optimum speed unavailable on account, retrying with normal speed:', errMsg);
+        // Unconditionally fall back to standard speed if optimum fails for any reason
+        if (requestedSpeed === 'optimum') {
+          console.warn('[REFUND] Optimum speed failed, retrying with normal speed:', errMsg);
           refundPayload.speed = 'normal';
           refundDoc.speedRequested = 'normal';
           rzpRefund = await rzp.payments.refund(effectivePaymentId, refundPayload);
