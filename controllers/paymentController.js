@@ -96,6 +96,14 @@ exports.handleWebhook = async (req, res) => {
         return res.json({ status: 'ok', info: 'already_processed' });
       }
 
+      // Yatra orders don't carry bus segments; mark order paid cleanly without calling bus segment builder
+      if (paymentOrder.bookingData?.packageId || !Array.isArray(paymentOrder.bookingData?.segments) || paymentOrder.bookingData.segments.length === 0) {
+        paymentOrder.status = 'paid';
+        paymentOrder.paymentId = paymentId.toString();
+        await paymentOrder.save();
+        return res.json({ status: 'ok', info: 'yatra_or_non_segment_order_marked_paid' });
+      }
+
       // Finalize the booking idempotently
       await bookingService.finalizeBooking({
         userId: paymentOrder.userId,

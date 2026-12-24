@@ -2,6 +2,7 @@
 const YatraPackage = require('../models/YatraPackage');
 const YatraBooking = require('../models/YatraBooking');
 const Payment = require('../models/Payment');
+const PaymentOrder = require('../models/PaymentOrder');
 const Bus = require('../models/Bus');
 const Wallet = require('../models/Wallet');
 const walletController = require('./walletController');
@@ -11,6 +12,18 @@ const { sendNotification } = require('../utils/notifications');
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
+
+function normalizeIdProofType(rawType) {
+  const val = String(rawType || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!val || val === 'aadhar' || val === 'aadhaar' || val === 'aadhaar_card' || val === 'aadhar_card') {
+    return 'aadhar';
+  }
+  if (val === 'pan' || val === 'pan_card') return 'pan';
+  if (val === 'passport') return 'passport';
+  if (val === 'voter' || val === 'voter_id' || val === 'voterid') return 'voter_id';
+  if (val === 'driving_license' || val === 'dl' || val === 'license') return 'driving_license';
+  return 'aadhar';
+}
 
 // ============================================================
 // OWNER APIS
@@ -771,11 +784,17 @@ exports.bookPackage = async (req, res) => {
       return res.status(400).json({ success: false, message: 'packageId and passengers are required' });
     }
 
-    // 1. Idempotency Check (Double-Tap Prevention)
+    // 1. Idempotency Check (Double-Tap & Razorpay Retry Prevention)
     if (idempotencyKey) {
       const existingBooking = await YatraBooking.findOne({ idempotencyKey, customerId });
       if (existingBooking) {
         return res.json({ success: true, message: 'Booking already processed', data: existingBooking });
+      }
+    }
+    if (req.body.razorpay_payment_id) {
+      const existingPaidBooking = await YatraBooking.findOne({ razorpayPaymentId: req.body.razorpay_payment_id });
+      if (existingPaidBooking) {
+        return res.json({ success: true, message: 'Booking already processed', data: existingPaidBooking });
       }
     }
 
@@ -784,11 +803,18 @@ exports.bookPackage = async (req, res) => {
       ? rawSelectedSeats.map(s => String(s).trim()).filter(Boolean)
       : passengers.map(p => p?.seatNumber ? String(p.seatNumber).trim() : null).filter(Boolean);
 
-    // Ensure passenger objects carry seatNumber when selectedSeats are supplied
-    const normalizedPassengers = passengers.map((p, idx) => ({
-      ...p,
-      seatNumber: p?.seatNumber || selectedSeats[idx] || undefined
-    }));
+    // Normalize passenger fields to guarantee Mongoose schema match (e.g. 'Aadhaar' -> 'aadhar')
+    const normalizedPassengers = passengers.map((p, idx) => {
+      const rawGender = String(p?.gender || 'male').trim().toLowerCase();
+      return {
+        name: String(p?.name || 'Pilgrim').trim(),
+        age: Math.max(1, Number(p?.age) || 25),
+        gender: ['male', 'female', 'other'].includes(rawGender) ? rawGender : 'male',
+        idProofType: normalizeIdProofType(p?.idProofType),
+        idProofNumber: p?.idProofNumber || p?.idNumber || undefined,
+        seatNumber: p?.seatNumber || selectedSeats[idx] || undefined
+      };
+    });
 
     // 2. ATOMIC SEAT RESERVATION (Race Condition Fix)
     // Find active package with enough seats and atomically increment bookedSeats
@@ -867,8 +893,14 @@ exports.bookPackage = async (req, res) => {
       idempotencyKey
     });
 
-    // 4. Payment Processing (with Rollback Safety)
+    // 4. Validate schema BEFORE touching money, then process payment with full compensating refund safety
+    let walletCredited = false;
+    let walletDebited = false;
+    let capturedRzpPaymentId = null;
+
     try {
+      await booking.validate();
+
       if (['card', 'upi', 'razorpay', 'online'].includes(paymentMethod)) {
         const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
         if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
@@ -885,6 +917,7 @@ exports.bookPackage = async (req, res) => {
           throw new Error('Invalid payment signature from Razorpay');
         }
 
+        capturedRzpPaymentId = razorpay_payment_id;
         booking.razorpayOrderId = razorpay_order_id;
         booking.razorpayPaymentId = razorpay_payment_id;
 
@@ -904,6 +937,12 @@ exports.bookPackage = async (req, res) => {
           source: 'money_added',
           description: `Online Payment Deposit (via Razorpay ${razorpay_payment_id})`
         });
+        walletCredited = true;
+
+        await PaymentOrder.findOneAndUpdate(
+          { razorpayOrderId: razorpay_order_id },
+          { status: 'completed', paymentId: razorpay_payment_id }
+        ).catch(() => {});
       }
 
       // Deduct from wallet
@@ -912,6 +951,7 @@ exports.bookPackage = async (req, res) => {
         bookingId: booking._id.toString(),
         description: `Yatra booking: ${pkg.title} (${seatsRequested} seat${seatsRequested > 1 ? 's' : ''})`
       });
+      walletDebited = true;
 
       booking.paymentStatus = 'paid';
       booking.transactionId = booking.razorpayPaymentId || `YTR_${booking._id.toString().slice(-8).toUpperCase()}`;
@@ -951,12 +991,47 @@ exports.bookPackage = async (req, res) => {
       res.status(201).json({ success: true, data: booking });
 
     } catch (payErr) {
-      // 5. ROLLBACK on Payment Failure
-      console.warn(`Payment failed for booking ${booking._id}, rolling back seats...`);
+      // 5. ROLLBACK seats AND reverse any money debited before failure
+      console.warn(`Payment/save failed for booking ${booking._id}, rolling back seats & money:`, payErr.message);
       await YatraPackage.findByIdAndUpdate(pkg._id, {
         $inc: { bookedSeats: -seatsRequested }
+      }).catch(() => {});
+
+      let compensatingRefundNote = '';
+      try {
+        if (walletDebited && !walletCredited) {
+          await Wallet.atomicRefund(customerId, totalAmount, {
+            transactionId: `YTR_REV_${booking._id.toString().slice(-8)}_${Date.now().toString().slice(-4)}`,
+            reason: `Rollback for failed booking save: ${payErr.message}`,
+            description: `Auto-refund to wallet after booking error (${pkg.title})`
+          });
+          compensatingRefundNote = ' Amount automatically returned to your wallet.';
+        } else if (capturedRzpPaymentId) {
+          const rzpRes = await refundService.processBookingRefund({
+            customerId,
+            bookingModel: 'YatraBooking',
+            bookingId: booking._id,
+            bookingRef: `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+            title: pkg.title,
+            amount: totalAmount,
+            reason: 'payment_failed',
+            razorpayPaymentId: capturedRzpPaymentId,
+            razorpayOrderId: booking.razorpayOrderId,
+            paymentId: booking.paymentId,
+            notes: `Automatic refund: Yatra booking save failed (${payErr.message})`
+          });
+          if (rzpRes?.success) {
+            compensatingRefundNote = ` Automatic refund (${rzpRes.gatewayRefId}) initiated to your Bank/UPI.`;
+          }
+        }
+      } catch (compErr) {
+        console.error('❌ [COMPENSATING REFUND ERROR]:', compErr.message);
+      }
+
+      return res.status(400).json({
+        success: false,
+        message: `Booking failed: ${payErr.message}${compensatingRefundNote}`
       });
-      return res.status(400).json({ success: false, message: 'Payment failed: ' + payErr.message });
     }
 
   } catch (error) {
