@@ -88,7 +88,18 @@ exports.createPackage = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing required fields' });
     }
 
-    if (new Date(endDate) <= new Date(startDate)) {
+    const parsedStart = new Date(startDate);
+    const parsedEnd = new Date(endDate);
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    if (Number.isNaN(parsedStart.getTime()) || Number.isNaN(parsedEnd.getTime())) {
+      return res.status(400).json({ success: false, message: 'Invalid start or end date format' });
+    }
+    if (parsedStart < startOfToday) {
+      return res.status(400).json({ success: false, message: 'Start date cannot be in the past. Please choose today or an upcoming date.' });
+    }
+    if (parsedEnd <= parsedStart) {
       return res.status(400).json({ success: false, message: 'End date must be after start date' });
     }
 
