@@ -22,6 +22,7 @@ router.use(checkRole(['staff']));
  *         description: Successful response
  */
 router.get('/active-trip', staffController.getActiveTrip);
+router.get('/manifest', staffController.getMyManifest);
 /**
  * @swagger
  * /api/staff/trip/{tripId}/manifest:

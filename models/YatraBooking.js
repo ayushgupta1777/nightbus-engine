@@ -162,18 +162,55 @@ const yatraBookingSchema = new mongoose.Schema({
   rejectedAt: Date,
   rejectionReason: String,
 
-  // Boarding OTP for the Yatra departure
+  // Boarding & Exit OTPs for Yatra departure / arrival
   boardingOtp: {
     type: String,
     length: 6
   },
-  
-  // Boarding Check-in Verification
+  exitOtp: {
+    type: String,
+    length: 6
+  },
+
+  // Boarding Check-in Verification (recorded with verifying crew member details)
   isBoarded: {
     type: Boolean,
     default: false
   },
   boardedAt: Date,
+  boardedBy: {
+    staffId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User'
+    },
+    staffName: String,
+    staffRole: String,
+    method: {
+      type: String,
+      enum: ['qr_scan', 'otp', 'manual', 'manifest'],
+      default: 'otp'
+    }
+  },
+
+  // Exit / Drop Verification
+  isDropped: {
+    type: Boolean,
+    default: false
+  },
+  droppedAt: Date,
+  droppedBy: {
+    staffId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User'
+    },
+    staffName: String,
+    staffRole: String,
+    method: {
+      type: String,
+      enum: ['qr_scan', 'otp', 'manual', 'manifest'],
+      default: 'otp'
+    }
+  },
   
   // Idempotency Key to prevent double charges
   idempotencyKey: {

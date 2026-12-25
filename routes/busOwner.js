@@ -938,6 +938,7 @@ router.post('/staff/assign', busOwnerController.assignStaff);
  *         description: Successful response
  */
 router.get('/staff/:staffId/assignments', busOwnerController.getStaffAssignments);
+router.get('/staff-operations', busOwnerController.getStaffOperations);
 /**
  * @swagger
  * /api/bus-owner/staff/{staffId}/status:
@@ -1267,6 +1268,7 @@ module.exports = router;
 // router.post('/staff/assign', busOwnerController.assignStaff);
 // router.put('/staff/:staffId', busOwnerController.updateStaffStatus);
 // router.get('/staff/:staffId/assignments', busOwnerController.getStaffAssignments);
+router.get('/staff-operations', busOwnerController.getStaffOperations);
 
 // // Analytics & Dashboard
 // router.get('/analytics/revenue', busOwnerController.getRevenueAnalytics);

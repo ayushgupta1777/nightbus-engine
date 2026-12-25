@@ -3,7 +3,9 @@ const mongoose = require('mongoose');
 const User = require('../models/User');
 const TripTimeline = require('../models/TripTimeline');
 const Segment = require('../models/Segment');
+const YatraBooking = require('../models/YatraBooking');
 const Bus = require('../models/Bus');
+const manifestService = require('../services/manifestService');
 
 
 const resolveSegment = async (segmentIdInput) => {
@@ -122,7 +124,41 @@ exports.verifyBoarding = async (req, res) => {
 
     const segment = await resolveSegment(segmentId);
     if (!segment) {
-      return res.status(404).json({ success: false, message: 'Booking not found' });
+      // Fallback: check if this ID / PNR refers to a YatraBooking
+      const cleanStr = String(segmentId || '').trim();
+      const yQuery = mongoose.Types.ObjectId.isValid(cleanStr)
+        ? { _id: cleanStr }
+        : /^YTR?/i.test(cleanStr)
+          ? {
+              $expr: {
+                $eq: [{ $toLower: { $substrCP: [{ $toString: '$_id' }, 18, 6] } }, cleanStr.replace(/^(YT|YTR)/i, '').toLowerCase()]
+              }
+            }
+          : null;
+      const yBooking = yQuery ? await YatraBooking.findOne(yQuery).populate('packageId', 'title') : null;
+      if (!yBooking) {
+        return res.status(404).json({ success: false, message: 'Booking not found' });
+      }
+      if (method === 'otp' && yBooking.boardingOtp && String(otp).trim() !== String(yBooking.boardingOtp).trim()) {
+        return res.status(400).json({ success: false, message: 'Invalid Boarding OTP for Yatra booking' });
+      }
+      if (!yBooking.exitOtp) {
+        yBooking.exitOtp = Math.floor(100000 + Math.random() * 900000).toString();
+      }
+      yBooking.isBoarded = true;
+      yBooking.boardedAt = new Date();
+      yBooking.boardedBy = {
+        staffId,
+        staffName: user.name,
+        staffRole: user.staffRole || user.role || 'staff',
+        method: ['qr_scan', 'otp', 'manual', 'manifest'].includes(method) ? method : 'otp'
+      };
+      await yBooking.save();
+      return res.json({
+        success: true,
+        message: `Yatra pilgrim boarded by ${user.name}`,
+        data: { yatraBooking: yBooking, entryType: 'yatra' }
+      });
     }
 
     const canBoard = segment.canBeBoarded();
@@ -171,13 +207,46 @@ exports.verifyDrop = async (req, res) => {
     const { segmentId, otp, location } = req.body;
 
     const user = await User.findById(staffId);
-    if (!user.permissions.get('verify_drop')) {
+    if (!user.permissions.get('verify_drop') && !user.permissions.get('manage_boarding')) {
       return res.status(403).json({ success: false, message: 'Insufficient permission to verify drop-off' });
     }
 
     const segment = await resolveSegment(segmentId);
     if (!segment) {
-      return res.status(404).json({ success: false, message: 'Booking not found' });
+      const cleanStr = String(segmentId || '').trim();
+      const yQuery = mongoose.Types.ObjectId.isValid(cleanStr)
+        ? { _id: cleanStr }
+        : /^YTR?/i.test(cleanStr)
+          ? {
+              $expr: {
+                $eq: [{ $toLower: { $substrCP: [{ $toString: '$_id' }, 18, 6] } }, cleanStr.replace(/^(YT|YTR)/i, '').toLowerCase()]
+              }
+            }
+          : null;
+      const yBooking = yQuery ? await YatraBooking.findOne(yQuery) : null;
+      if (!yBooking) {
+        return res.status(404).json({ success: false, message: 'Booking not found' });
+      }
+      if (!yBooking.isBoarded) {
+        return res.status(400).json({ success: false, message: 'Pilgrim is not marked as boarded' });
+      }
+      if (otp && yBooking.exitOtp && String(otp).trim() !== String(yBooking.exitOtp).trim() && req.body.method !== 'manifest') {
+        return res.status(400).json({ success: false, message: 'Invalid Exit OTP' });
+      }
+      yBooking.isDropped = true;
+      yBooking.droppedAt = new Date();
+      yBooking.droppedBy = {
+        staffId,
+        staffName: user.name,
+        staffRole: user.staffRole || user.role || 'staff',
+        method: req.body.method || 'otp'
+      };
+      await yBooking.save();
+      return res.json({
+        success: true,
+        message: `Yatra pilgrim drop-off verified by ${user.name}`,
+        data: { yatraBooking: yBooking, entryType: 'yatra' }
+      });
     }
 
     if (segment.status !== 'boarded') {
@@ -335,41 +404,67 @@ exports.updateTripStatus = async (req, res) => {
 };
 
 /**
- * Get Passenger Manifest for active trip
+ * Get unified Bus + Yatra manifest for the staff member's assigned bus/fleet (no tripId required)
+ */
+exports.getMyManifest = async (req, res) => {
+  try {
+    const staffId = req.userId;
+    const user = await User.findById(staffId).select('name role staffRole assignedBus ownerId').lean();
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Staff user not found' });
+    }
+
+    const manifestData = await manifestService.buildUnifiedManifest({
+      busIds: user.assignedBus ? [user.assignedBus] : [],
+      ownerId: user.ownerId || null
+    });
+
+    res.json({
+      success: true,
+      count: manifestData.unifiedManifest.length,
+      data: {
+        segments: manifestData.unifiedManifest,
+        busSegments: manifestData.segments,
+        yatraManifest: manifestData.yatraManifest,
+        unifiedManifest: manifestData.unifiedManifest,
+        buses: manifestData.buses
+      }
+    });
+  } catch (error) {
+    console.error('❌ Get my unified manifest error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Get Passenger Manifest for active trip (combines Bus Segments + Yatra Bookings)
  */
 exports.getPassengerManifest = async (req, res) => {
     try {
         const staffId = req.userId;
         const { tripId } = req.params;
 
-        const user = await User.findById(staffId);
-        // Any staff on the trip should be able to see the manifest
-        
+        const user = await User.findById(staffId).select('ownerId assignedBus').lean();
         const trip = await TripTimeline.findById(tripId);
         if (!trip) {
             return res.status(404).json({ success: false, message: 'Trip not found' });
         }
 
-        // Fetch all confirmed/boarded segments for this journey and bus today
-        const startOfDay = new Date(trip.serviceDate);
-        startOfDay.setHours(0, 0, 0, 0);
-        
-        const endOfDay = new Date(trip.serviceDate);
-        endOfDay.setHours(23, 59, 59, 999);
-
-        const segments = await Segment.find({
-            busId: trip.busId,
-            travelDate: { 
-                $gte: startOfDay,
-                $lt: endOfDay
-            },
-            status: { $in: ['confirmed', 'boarded', 'in_transit', 'completed'] }
-        }).sort('fromStop.name');
+        const manifestData = await manifestService.buildUnifiedManifest({
+            busIds: [trip.busId],
+            ownerId: user?.ownerId || null,
+            serviceDate: trip.serviceDate
+        });
 
         res.json({
             success: true,
-            count: segments.length,
-            data: { segments }
+            count: manifestData.unifiedManifest.length,
+            data: {
+                segments: manifestData.unifiedManifest,
+                busSegments: manifestData.segments,
+                yatraManifest: manifestData.yatraManifest,
+                unifiedManifest: manifestData.unifiedManifest
+            }
         });
 
     } catch (error) {

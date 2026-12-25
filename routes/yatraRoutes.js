@@ -219,6 +219,8 @@ router.put('/owner/packages/:id', yatraController.updatePackage);
 router.put('/owner/packages/:id/start', yatraController.startTour);
 router.post('/owner/packages/:id/board', yatraController.verifyBoarding);
 router.post('/verify-boarding', yatraController.verifyBoarding);
+router.post('/owner/packages/:id/drop', yatraController.verifyDrop);
+router.post('/verify-drop', yatraController.verifyDrop);
 router.put('/owner/packages/:id/location', yatraController.updateLocation);
 router.post('/owner/packages/:id/announcement', yatraController.postAnnouncement);
 /**

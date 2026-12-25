@@ -1100,6 +1100,110 @@ exports.getStaffAssignments = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/bus-owner/staff-operations
+ * Returns Owner's Fleet Crew (Captain/Driver/Conductor), Complete Crew Session Stats,
+ * and Unified Bus + Yatra Manifest with OTPs, Boarding, Exit/Drop & Verifying Crew Member.
+ */
+exports.getStaffOperations = async (req, res) => {
+  try {
+    const ownerId = req.userId;
+    const manifestService = require('../services/manifestService');
+
+    const [buses, staffList, assignments] = await Promise.all([
+      Bus.find({ ownerId }).select('busName operatorName busNumber registrationNumber chassisNumber busType totalSeats').lean(),
+      User.find({ ownerId, role: 'staff' }).select('-password').sort({ createdAt: -1 }).lean(),
+      StaffAssignment.find({ ownerId })
+        .populate('staffId', 'name phone staffRole')
+        .populate('busId', 'busName busNumber registrationNumber chassisNumber')
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean()
+    ]);
+
+    const busIds = buses.map((b) => b._id);
+    const manifestData = await manifestService.buildUnifiedManifest({ busIds, ownerId });
+    const manifest = manifestData.unifiedManifest || [];
+
+    const busMap = new Map();
+    buses.forEach((b) => busMap.set(String(b._id), b));
+
+    const crew = staffList.map((member) => {
+      const mId = String(member._id);
+      const memberAssignments = assignments.filter((a) => String(a.staffId?._id || a.staffId) === mId);
+      const activeAssignment = memberAssignments.find((a) => ['assigned', 'started'].includes(a.status)) || memberAssignments[0] || null;
+      const assignedBusObj =
+        (activeAssignment?.busId && typeof activeAssignment.busId === 'object' ? activeAssignment.busId : null) ||
+        busMap.get(String(member.assignedBus || activeAssignment?.busId || '')) ||
+        null;
+
+      const verifiedBoardings = manifest.filter(
+        (m) => m.boardedBy && String(m.boardedBy.staffId || '') === mId
+      );
+      const verifiedDrops = manifest.filter(
+        (m) => m.droppedBy && String(m.droppedBy.staffId || '') === mId
+      );
+
+      const perms = member.permissions instanceof Map
+        ? Object.fromEntries(member.permissions)
+        : (member.permissions || {});
+
+      return {
+        _id: member._id,
+        name: member.name,
+        phone: member.phone,
+        email: member.email,
+        staffRole: member.staffRole || activeAssignment?.role || 'conductor',
+        isActive: member.isActive !== false,
+        assignedBus: assignedBusObj
+          ? {
+              _id: assignedBusObj._id,
+              busName: assignedBusObj.operatorName || assignedBusObj.busName,
+              busNumber: assignedBusObj.busNumber || assignedBusObj.registrationNumber || assignedBusObj.chassisNumber
+            }
+          : null,
+        session: {
+          status: activeAssignment?.status || (assignedBusObj ? 'assigned' : 'standby'),
+          shiftDate: activeAssignment?.shiftDate || member.currentAssignment?.shiftDate || new Date().toISOString().split('T')[0],
+          shiftStartTime: activeAssignment?.shiftStartTime || member.currentAssignment?.shiftStartTime || '06:00',
+          shiftEndTime: activeAssignment?.shiftEndTime || member.currentAssignment?.shiftEndTime || '22:00',
+          startedAt: activeAssignment?.startedAt || activeAssignment?.createdAt || member.createdAt,
+          completedAt: activeAssignment?.completedAt || null,
+          boardingsVerifiedCount: verifiedBoardings.length,
+          dropsVerifiedCount: verifiedDrops.length,
+          totalManifestHandled: new Set([...verifiedBoardings, ...verifiedDrops].map((x) => x.id)).size
+        },
+        permissions: perms
+      };
+    });
+
+    const summary = {
+      totalCrew: crew.length,
+      activeCrew: crew.filter((c) => c.isActive && c.assignedBus).length,
+      totalPassengers: manifest.length,
+      boardedCount: manifest.filter((m) => m.isBoarded).length,
+      pendingBoardingCount: manifest.filter((m) => !m.isBoarded).length,
+      droppedCount: manifest.filter((m) => m.isDropped).length,
+      yatraCount: manifest.filter((m) => m.entryType === 'yatra').length,
+      busCount: manifest.filter((m) => m.entryType === 'bus').length
+    };
+
+    res.json({
+      success: true,
+      data: {
+        crew,
+        buses,
+        assignments,
+        manifest,
+        summary
+      }
+    });
+  } catch (error) {
+    console.error('❌ [GET STAFF OPERATIONS ERROR]', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 exports.updateStaffStatus = async (req, res) => {
   try {
     const { staffId } = req.params;

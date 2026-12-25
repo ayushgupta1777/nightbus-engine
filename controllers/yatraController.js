@@ -4,6 +4,7 @@ const YatraBooking = require('../models/YatraBooking');
 const Payment = require('../models/Payment');
 const PaymentOrder = require('../models/PaymentOrder');
 const Bus = require('../models/Bus');
+const User = require('../models/User');
 const Wallet = require('../models/Wallet');
 const walletController = require('./walletController');
 const refundService = require('../services/refundService');
@@ -339,13 +340,29 @@ exports.verifyBoarding = async (req, res) => {
       return res.status(404).json({ success: false, message: 'No matching pilgrim booking found with provided OTP / PNR.' });
     }
 
+    const verifierId = req.userId || req.user?._id || req.user?.id || null;
+    const verifier = verifierId ? await User.findById(verifierId).select('name role staffRole').lean() : null;
+    const verifierName = verifier?.name || req.user?.name || 'Crew Member';
+    const verifierRole = verifier?.staffRole || verifier?.role || req.user?.role || 'staff';
+    const verifyMethod = req.body.method || (otp ? 'otp' : 'qr_scan');
+
+    if (!booking.exitOtp) {
+      booking.exitOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    }
+
     booking.isBoarded = true;
     booking.boardedAt = new Date();
+    booking.boardedBy = {
+      staffId: verifier?._id || verifierId || undefined,
+      staffName: verifierName,
+      staffRole: verifierRole,
+      method: ['qr_scan', 'otp', 'manual', 'manifest'].includes(verifyMethod) ? verifyMethod : 'otp'
+    };
     await booking.save();
 
     res.json({
       success: true,
-      message: 'Pilgrim boarding verified! Welcome to the sacred journey.',
+      message: `Pilgrim boarding verified by ${verifierName} (${verifierRole})!`,
       data: {
         bookingId: booking._id,
         pnr: `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
@@ -354,7 +371,89 @@ exports.verifyBoarding = async (req, res) => {
         seatsBooked: booking.seatsBooked,
         customerName: booking.customerId?.name || booking.passengers?.[0]?.name,
         mealPreference: booking.mealPreference,
-        boardedAt: booking.boardedAt
+        boardedAt: booking.boardedAt,
+        exitOtp: booking.exitOtp,
+        boardedBy: booking.boardedBy
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * POST /yatra/owner/packages/:id/drop
+ * Verify Yatra pilgrim drop/exit via Exit OTP or PNR
+ */
+exports.verifyDrop = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { bookingId, otp, pnr } = req.body;
+    const mongoose = require('mongoose');
+
+    const query = {};
+    if (id && id !== 'any' && mongoose.Types.ObjectId.isValid(id)) {
+      query.packageId = id;
+    }
+
+    if (bookingId && mongoose.Types.ObjectId.isValid(bookingId)) {
+      query._id = bookingId;
+    } else if (pnr) {
+      const cleanPnr = pnr.toString().replace(/^(YT|YTR)/i, '').trim();
+      const orClauses = [{ exitOtp: otp?.toString().trim() || cleanPnr }];
+      if (mongoose.Types.ObjectId.isValid(cleanPnr)) {
+        orClauses.push({ _id: cleanPnr });
+      } else if (cleanPnr.length === 6) {
+        orClauses.push({
+          $expr: {
+            $eq: [{ $toLower: { $substrCP: [{ $toString: '$_id' }, 18, 6] } }, cleanPnr.toLowerCase()]
+          }
+        });
+      }
+      query.$or = orClauses;
+    } else if (otp) {
+      query.exitOtp = otp.toString().trim();
+    }
+
+    const booking = await YatraBooking.findOne(query)
+      .populate('customerId', 'name phone')
+      .populate('packageId', 'title departurePoint destinationCity busId');
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'No matching pilgrim booking found for drop verification.' });
+    }
+    if (!booking.isBoarded) {
+      return res.status(400).json({ success: false, message: 'Pilgrim must be boarded before verifying exit/drop.' });
+    }
+    if (otp && booking.exitOtp && String(otp).trim() !== String(booking.exitOtp).trim() && req.body.method !== 'manifest') {
+      return res.status(400).json({ success: false, message: 'Invalid Exit OTP for Yatra drop-off.' });
+    }
+
+    const verifierId = req.userId || req.user?._id || req.user?.id || null;
+    const verifier = verifierId ? await User.findById(verifierId).select('name role staffRole').lean() : null;
+    const verifierName = verifier?.name || req.user?.name || 'Crew Member';
+    const verifierRole = verifier?.staffRole || verifier?.role || req.user?.role || 'staff';
+
+    booking.isDropped = true;
+    booking.droppedAt = new Date();
+    booking.droppedBy = {
+      staffId: verifier?._id || verifierId || undefined,
+      staffName: verifierName,
+      staffRole: verifierRole,
+      method: req.body.method || 'otp'
+    };
+    await booking.save();
+
+    res.json({
+      success: true,
+      message: `Pilgrim drop/exit verified by ${verifierName}!`,
+      data: {
+        bookingId: booking._id,
+        pnr: `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+        packageTitle: booking.packageId?.title || 'Yatra Tour',
+        customerName: booking.customerId?.name || booking.passengers?.[0]?.name,
+        droppedAt: booking.droppedAt,
+        droppedBy: booking.droppedBy
       }
     });
   } catch (error) {
