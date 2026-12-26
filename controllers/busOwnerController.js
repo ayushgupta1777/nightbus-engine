@@ -67,44 +67,76 @@ exports.updateOwnerSettings = async (req, res) => {
 exports.createBus = async (req, res) => {
   try {
     const ownerId = req.userId;
-    const { permitNumber, permitIssueDate, permitExpiryDate, insurancePolicyNumber, insuranceIssueDate, insuranceExpiryDate, fitnessNumber } = req.body;
+    const {
+      registrationNumber,
+      permitNumber,
+      permitIssueDate,
+      permitExpiryDate,
+      insurancePolicyNumber,
+      insuranceNumber,
+      insuranceIssueDate,
+      insuranceExpiryDate,
+      fitnessNumber,
+      crewRoster,
+      rcPhoto,
+      insurancePhoto,
+      fitnessPhoto,
+      permitPhoto,
+    } = req.body;
 
-    if (!permitNumber || !permitNumber.trim()) {
-      return res.status(400).json({ success: false, message: 'Permit number is mandatory' });
+    const finalInsurance = (insurancePolicyNumber || insuranceNumber || '').trim();
+    if (!registrationNumber || !registrationNumber.trim()) {
+      return res.status(400).json({ success: false, message: 'Registration Number (RC No.) is mandatory' });
     }
-    if (!permitIssueDate) {
-      return res.status(400).json({ success: false, message: 'Permit issue date is mandatory' });
-    }
-    if (!permitExpiryDate) {
-      return res.status(400).json({ success: false, message: 'Permit expiry date is mandatory' });
-    }
-    if (!insurancePolicyNumber || !insurancePolicyNumber.trim()) {
+    if (!finalInsurance) {
       return res.status(400).json({ success: false, message: 'Insurance policy number is mandatory' });
     }
-    if (!insuranceIssueDate) {
-      return res.status(400).json({ success: false, message: 'Insurance issue date is mandatory' });
-    }
-    if (!insuranceExpiryDate) {
-      return res.status(400).json({ success: false, message: 'Insurance expiry date is mandatory' });
-    }
-    if (!fitnessNumber || !fitnessNumber.trim()) {
-      return res.status(400).json({ success: false, message: 'Fitness certificate number is mandatory' });
+    if (crewRoster) {
+      if (!crewRoster.captainName?.trim() || !crewRoster.conductorName?.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Minimum 2 crew members are compulsory: 1 Captain (Driver) and 1 Conductor (Ticket & OTP Authority).'
+        });
+      }
     }
 
-    const busData = { ...req.body, ownerId };
+    const now = new Date();
+    const nextYear = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    const docs = Array.isArray(req.body.documents) ? [...req.body.documents] : [];
+    if (rcPhoto) docs.push({ type: 'rc_book', number: registrationNumber, documentUrl: rcPhoto, issueDate: now, expiryDate: nextYear });
+    if (insurancePhoto) docs.push({ type: 'insurance', number: finalInsurance, documentUrl: insurancePhoto, issueDate: now, expiryDate: nextYear });
+    if (fitnessPhoto && fitnessNumber) docs.push({ type: 'fitness_certificate', number: fitnessNumber, documentUrl: fitnessPhoto, issueDate: now, expiryDate: nextYear });
+    if (permitPhoto && permitNumber) docs.push({ type: 'permit', number: permitNumber, documentUrl: permitPhoto, issueDate: now, expiryDate: nextYear });
+
+    const busData = {
+      ...req.body,
+      ownerId,
+      insurancePolicyNumber: finalInsurance,
+      insuranceIssueDate: insuranceIssueDate || now,
+      insuranceExpiryDate: insuranceExpiryDate || nextYear,
+      permitNumber: (permitNumber || 'PENDING-PERMIT').trim(),
+      permitIssueDate: permitIssueDate || now,
+      permitExpiryDate: permitExpiryDate || nextYear,
+      fitnessNumber: (fitnessNumber || 'PENDING-FITNESS').trim(),
+      documents: docs,
+      verificationStatus: 'pending_approval',
+      verificationSlaHours: 48,
+      verificationSubmittedAt: now,
+      isActive: false
+    };
 
     const bus = new Bus(busData);
-    
+
     // Generate default seat configuration if not provided by frontend
     if (!bus.seatConfiguration || bus.seatConfiguration.length === 0) {
       bus.seatConfiguration = bus.generateSeatConfiguration();
     }
-    
+
     await bus.save();
 
     res.status(201).json({
       success: true,
-      message: 'Bus created successfully',
+      message: 'Bus submitted for Admin document verification (24-72 hrs SLA).',
       data: { bus }
     });
   } catch (error) {
@@ -1766,5 +1798,79 @@ exports.getBusBookingsByDate = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
+exports.requestEmergencyDriverAuthority = async (req, res) => {
+  try {
+    const { busId } = req.params;
+    const { issueType, notes, requestedByName, requestedByRole } = req.body;
+    const bus = await Bus.findById(busId);
+    if (!bus) return res.status(404).json({ success: false, message: 'Bus not found' });
+
+    if (!bus.crewRoster) bus.crewRoster = {};
+    if (!Array.isArray(bus.crewRoster.emergencyRequests)) bus.crewRoster.emergencyRequests = [];
+
+    const entry = {
+      requestedByName: requestedByName || bus.crewRoster.captainName || 'Bus Driver',
+      requestedByRole: requestedByRole || 'driver',
+      issueType: issueType || 'Conductor Mobile Issue',
+      notes: notes || 'Conductor phone damaged / battery dead — requesting temporary driver boarding OTP permission.',
+      status: 'pending',
+      requestedAt: new Date()
+    };
+    bus.crewRoster.emergencyRequests.unshift(entry);
+    bus.markModified('crewRoster');
+    await bus.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Emergency Driver Boarding Authority request sent to Bus Owner.',
+      data: { bus, request: bus.crewRoster.emergencyRequests[0] }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.decideEmergencyDriverAuthority = async (req, res) => {
+  try {
+    const { busId, requestId } = req.params;
+    const { decision } = req.body; // 'approve' | 'reject' | 'revoke'
+    const bus = await Bus.findOne({ _id: busId, ownerId: req.userId });
+    if (!bus) return res.status(404).json({ success: false, message: 'Bus not found for this owner' });
+
+    if (!bus.crewRoster) bus.crewRoster = {};
+    const target = bus.crewRoster.emergencyRequests?.id(requestId);
+
+    if (decision === 'revoke') {
+      bus.crewRoster.authorityHolder = 'conductor';
+      bus.crewRoster.authorityReason = 'Restored to Primary Conductor';
+      if (target) {
+        target.status = 'revoked';
+        target.decidedAt = new Date();
+      }
+    } else if (decision === 'approve') {
+      bus.crewRoster.authorityHolder = 'driver_emergency';
+      bus.crewRoster.authorityReason = target
+        ? `Emergency granted (${target.issueType})`
+        : 'Owner granted Driver emergency OTP authority';
+      if (target) {
+        target.status = 'approved';
+        target.decidedAt = new Date();
+      }
+    } else {
+      if (target) {
+        target.status = 'rejected';
+        target.decidedAt = new Date();
+      }
+    }
+
+    bus.markModified('crewRoster');
+    await bus.save();
+    res.json({ success: true, message: `Authority status updated (${decision})`, data: { bus } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 
 

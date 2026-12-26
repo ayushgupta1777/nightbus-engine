@@ -121,8 +121,52 @@ exports.getBookingDetails = async (req, res) => {
 // Get all buses
 exports.getAllBuses = async (req, res) => {
   try {
-    const buses = await Bus.find().populate('ownerId');
+    const buses = await Bus.find().populate('ownerId', 'name companyName email phone').sort('-createdAt');
     res.status(200).json({ success: true, buses });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Get pending bus document verifications (24-72h manual SLA queue)
+exports.getPendingBusVerifications = async (req, res) => {
+  try {
+    const buses = await Bus.find({
+      verificationStatus: { $in: ['pending_approval', 'rejected'] }
+    })
+      .populate('ownerId', 'name companyName email phone')
+      .sort('-createdAt');
+    res.status(200).json({ success: true, count: buses.length, buses });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Approve or reject bus registration after 24-72h manual RC / Chassis / Insurance verification
+exports.verifyBusRegistration = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { decision, reason } = req.body; // 'approve' | 'reject'
+    const bus = await Bus.findById(id);
+    if (!bus) return res.status(404).json({ success: false, message: 'Bus not found' });
+
+    if (decision === 'reject') {
+      bus.verificationStatus = 'rejected';
+      bus.isActive = false;
+      bus.rejectionReason = reason || 'Document details mismatch (RC / Chassis / Insurance). Please re-submit.';
+    } else {
+      bus.verificationStatus = 'approved';
+      bus.isActive = true;
+      bus.verifiedAt = new Date();
+      bus.verifiedBy = req.userId;
+      bus.rejectionReason = '';
+    }
+    await bus.save();
+    res.status(200).json({
+      success: true,
+      message: decision === 'reject' ? 'Bus registration rejected' : 'Bus verified & approved live on dashboard!',
+      bus
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

@@ -939,6 +939,8 @@ router.post('/staff/assign', busOwnerController.assignStaff);
  */
 router.get('/staff/:staffId/assignments', busOwnerController.getStaffAssignments);
 router.get('/staff-operations', busOwnerController.getStaffOperations);
+router.post('/buses/:busId/crew-authority-request', busOwnerController.requestEmergencyDriverAuthority);
+router.patch('/buses/:busId/crew-authority-request/:requestId', busOwnerController.decideEmergencyDriverAuthority);
 /**
  * @swagger
  * /api/bus-owner/staff/{staffId}/status:
@@ -1269,6 +1271,8 @@ module.exports = router;
 // router.put('/staff/:staffId', busOwnerController.updateStaffStatus);
 // router.get('/staff/:staffId/assignments', busOwnerController.getStaffAssignments);
 router.get('/staff-operations', busOwnerController.getStaffOperations);
+router.post('/buses/:busId/crew-authority-request', busOwnerController.requestEmergencyDriverAuthority);
+router.patch('/buses/:busId/crew-authority-request/:requestId', busOwnerController.decideEmergencyDriverAuthority);
 
 // // Analytics & Dashboard
 // router.get('/analytics/revenue', busOwnerController.getRevenueAnalytics);

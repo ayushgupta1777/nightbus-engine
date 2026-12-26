@@ -468,6 +468,8 @@ router.patch('/marketplace/products/:productId/status', adminController.togglePr
  *       200:
  *         description: Successful response
  */
+router.get('/buses/pending', adminController.getPendingBusVerifications);
+router.patch('/buses/:id/verify', adminController.verifyBusRegistration);
 router.get('/food/stats', adminController.getGlobalFoodStats);
 
 module.exports = router;

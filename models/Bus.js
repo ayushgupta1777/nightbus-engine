@@ -58,8 +58,76 @@ const busSchema = new mongoose.Schema({
   },
   busType: {
     type: String,
-    enum: ['AC', 'Non-AC', 'Sleeper', 'Seater', 'Semi-Sleeper', 'AC Sleeper', 'AC Seater', 'Non-AC Seater'],
+    enum: [
+      'AC', 'Non-AC', 'Sleeper', 'Seater', 'Semi-Sleeper',
+      'AC Sleeper', 'AC Seater', 'Non-AC Seater',
+      '2+3 Seater', '2+2 Seater', '1+1 Sleeper', '1+2 Sleeper',
+      'Double Decker', 'Single Decker Seater',
+      'AC Sleeper 2+1', 'Multi-Axle Volvo Sleeper', 'Push-Back AC Seater'
+    ],
     default: 'Seater'
+  },
+  layoutPreset: {
+    type: String,
+    default: '1x2_sleeper'
+  },
+  vinChassisNumber: {
+    type: String,
+    uppercase: true,
+    trim: true
+  },
+  companyName: {
+    type: String,
+    trim: true
+  },
+  verificationStatus: {
+    type: String,
+    enum: ['pending_approval', 'approved', 'rejected'],
+    default: 'pending_approval'
+  },
+  verificationSlaHours: {
+    type: Number,
+    default: 48
+  },
+  verificationSubmittedAt: {
+    type: Date,
+    default: Date.now
+  },
+  verifiedAt: Date,
+  verifiedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
+  rejectionReason: String,
+  crewRoster: {
+    captainName: String,
+    captainPhone: String,
+    captainStaffId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    conductorName: String,
+    conductorPhone: String,
+    conductorStaffId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    cleanerName: String,
+    cleanerPhone: String,
+    cleanerStaffId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    authorityHolder: {
+      type: String,
+      enum: ['conductor', 'driver_emergency'],
+      default: 'conductor'
+    },
+    authorityReason: String,
+    emergencyRequests: [{
+      requestedByName: String,
+      requestedByRole: String,
+      issueType: String,
+      notes: String,
+      status: {
+        type: String,
+        enum: ['pending', 'approved', 'rejected', 'revoked'],
+        default: 'pending'
+      },
+      requestedAt: { type: Date, default: Date.now },
+      decidedAt: Date
+    }]
   },
   totalSeats: {
     type: Number,
@@ -81,6 +149,8 @@ const busSchema = new mongoose.Schema({
       'Blanket',
       'Pillow',
       'Reading Light',
+      'CCTV Safety',
+      'Emergency Exit',
       'Snacks'
     ],
     default: []
@@ -357,6 +427,21 @@ const busSchema = new mongoose.Schema({
 busSchema.index({ ownerId: 1, isActive: 1 });
 busSchema.index({ currentLocation: '2dsphere' });
 busSchema.index({ busNumber: 1 }); // Ensure we have an index for the field we use for search/populate
+
+// Pre-validate hook so chassisNumber and busNumber are always clean before validation
+busSchema.pre('validate', function(next) {
+  if (!this.busNumber && this.registrationNumber) {
+    this.busNumber = this.registrationNumber;
+  }
+  const cleanReg = (this.registrationNumber || 'NIGHTBUS0000').replace(/[^A-Z0-9]/ig, '').toUpperCase();
+  if (!this.chassisNumber || !/^[A-Z0-9]{17}$/.test(this.chassisNumber)) {
+    if (this.chassisNumber && !this.vinChassisNumber) {
+      this.vinChassisNumber = String(this.chassisNumber).toUpperCase();
+    }
+    this.chassisNumber = `NB${cleanReg}`.padEnd(17, '0').slice(0, 17);
+  }
+  next();
+});
 
 // Pre-save hook to ensure busNumber and chassisNumber are populated
 busSchema.pre('save', function(next) {
