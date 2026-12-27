@@ -47,7 +47,10 @@ const notificationSchema = new mongoose.Schema({
       "new_rental_lead",
       "new_service_lead",
       "provider_response",
-      "bus_announcement"
+      "bus_announcement",
+      "yatra_booking",
+      "yatra_cancelled",
+      "yatra_approval"
     ],
     required: true
   },
