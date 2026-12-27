@@ -23,9 +23,8 @@ const autoCompletePastJourneys = async () => {
       travelDate: { $lt: yesterday }
     });
 
-    if (pastSegments.length === 0) return;
-
-    console.log(`[AUTO-COMPLETE] Found ${pastSegments.length} past segments to complete`);
+    if (pastSegments.length > 0) {
+      console.log(`[AUTO-COMPLETE] Found ${pastSegments.length} past segments to complete`);
 
     const journeyIdsToUpdate = new Set();
 
@@ -74,6 +73,7 @@ const autoCompletePastJourneys = async () => {
           await journey.save();
         }
       }
+    }
     }
 
     // 3. Auto-complete expired Yatra tours & their confirmed bookings
