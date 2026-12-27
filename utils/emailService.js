@@ -260,9 +260,68 @@ const sendRefundStatusEmail = async ({
   });
 };
 
+/**
+ * Send Yatra booking confirmation, pending-approval, or operator-approved email
+ */
+const sendYatraStatusEmail = async ({
+  to,
+  customerName = 'Pilgrim',
+  bookingRef = '',
+  title = 'Yatra Package',
+  status = 'confirmed',
+  boardingOtp = '',
+  amount = 0,
+  seatsBooked = 1,
+  startDate = null
+}) => {
+  const isPending = status === 'pending_approval';
+  const isApproved = status === 'approved';
+  const headline = isPending
+    ? '⏳ Yatra Booking Request Received'
+    : isApproved
+      ? '✅ Yatra Booking Approved by Operator'
+      : '🛕 Yatra Booking Confirmed!';
+  const accent = isPending ? '#d97706' : '#059669';
+  const dateLabel = startDate ? new Date(startDate).toDateString() : 'Scheduled Departure';
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 14px; max-width: 580px; background: #ffffff;">
+      <div style="background: ${accent}; color: #ffffff; padding: 16px 20px; border-radius: 10px;">
+        <h2 style="margin: 0; font-size: 18px;">${headline}</h2>
+        <p style="margin: 4px 0 0; font-size: 12px; opacity: 0.9;">Booking Ref: ${bookingRef || 'NightBus'} • ${title}</p>
+      </div>
+      <div style="margin-top: 16px; font-size: 14px; color: #0f172a;">
+        <p>Namaste ${customerName},</p>
+        <p>${
+          isPending
+            ? `Your booking request for <strong>${title}</strong> (${seatsBooked} seat(s), ₹${amount}) has been sent to the Bus Owner for approval.`
+            : `Your pilgrimage journey <strong>${title}</strong> (${seatsBooked} seat(s), ₹${amount}) is confirmed!${boardingOtp ? ` Show Boarding OTP <strong>${boardingOtp}</strong> to the crew at pickup.` : ''}`
+        }</p>
+      </div>
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-top: 12px; font-size: 13px; color: #334155;">
+        <div><strong>Booking Ref:</strong> ${bookingRef || 'N/A'}</div>
+        <div><strong>Departure:</strong> ${dateLabel}</div>
+        <div><strong>Seats Booked:</strong> ${seatsBooked}</div>
+        <div><strong>Total Paid:</strong> ₹${amount}</div>
+        ${!isPending && boardingOtp ? `<div><strong>Boarding OTP:</strong> <code style="font-size: 15px;">${boardingOtp}</code></div>` : ''}
+      </div>
+      <p style="margin-top: 16px; font-size: 12px; color: #64748b;">Questions? Reply or write to support@nightbusjourney.com with your Booking Ref.</p>
+    </div>
+  `;
+
+  return dispatchEmail({
+    to,
+    subject: `${headline} (${bookingRef || title})`,
+    text: `${headline}\nBooking: ${bookingRef} (${title})\nSeats: ${seatsBooked}\nAmount: ₹${amount}\nDeparture: ${dateLabel}${!isPending && boardingOtp ? `\nBoarding OTP: ${boardingOtp}` : ''}`,
+    html,
+    senderName: 'Night Bus Yatra'
+  });
+};
+
 module.exports = {
   sendOTP,
   sendQaResolutionEmail,
-  sendRefundStatusEmail
+  sendRefundStatusEmail,
+  sendYatraStatusEmail
 };
 

@@ -3,6 +3,8 @@ const Segment = require('../models/Segment');
 const Journey = require('../models/Journey');
 const Bus = require('../models/Bus');
 const Wallet = require('../models/Wallet');
+const YatraPackage = require('../models/YatraPackage');
+const YatraBooking = require('../models/YatraBooking');
 
 /**
  * AUTO-COMPLETE SERVICE
@@ -71,6 +73,25 @@ const autoCompletePastJourneys = async () => {
           console.log(`[AUTO-COMPLETE] Marking Journey #${journey._id.toString().slice(-6).toUpperCase()} as COMPLETED`);
           await journey.save();
         }
+      }
+    }
+
+    // 3. Auto-complete expired Yatra tours & their confirmed bookings
+    const expiredPackages = await YatraPackage.find({
+      status: { $in: ['active', 'full', 'in_progress'] },
+      endDate: { $lt: yesterday }
+    });
+
+    if (expiredPackages.length > 0) {
+      for (const yPkg of expiredPackages) {
+        yPkg.status = 'completed';
+        await yPkg.save();
+
+        const completedRes = await YatraBooking.updateMany(
+          { packageId: yPkg._id, status: 'confirmed' },
+          { $set: { status: 'completed' } }
+        );
+        console.log(`[AUTO-COMPLETE] Marked Yatra "${yPkg.title}" completed (${completedRes.modifiedCount || 0} bookings transitioned).`);
       }
     }
 

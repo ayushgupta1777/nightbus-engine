@@ -3,6 +3,9 @@ const PaymentOrder = require('../models/PaymentOrder');
 const bookingService = require('../services/bookingService');
 const Payment = require('../models/Payment');
 const Refund = require('../models/Refund');
+const YatraPackage = require('../models/YatraPackage');
+const YatraBooking = require('../models/YatraBooking');
+const User = require('../models/User');
 const refundService = require('../services/refundService');
 const Razorpay = require('razorpay');
 
@@ -96,12 +99,93 @@ exports.handleWebhook = async (req, res) => {
         return res.json({ status: 'ok', info: 'already_processed' });
       }
 
-      // Yatra orders don't carry bus segments; mark order paid cleanly without calling bus segment builder
+      // Yatra orders: idempotently create YatraBooking if client disconnected right after Razorpay checkout
       if (paymentOrder.bookingData?.packageId || !Array.isArray(paymentOrder.bookingData?.segments) || paymentOrder.bookingData.segments.length === 0) {
-        paymentOrder.status = 'paid';
+        const yData = paymentOrder.bookingData || {};
+        if (yData.packageId) {
+          const existingYatra = await YatraBooking.findOne({
+            $or: [{ razorpayOrderId: orderId }, { razorpayPaymentId: paymentId.toString() }]
+          });
+
+          if (!existingYatra) {
+            const pkg = await YatraPackage.findById(yData.packageId);
+            if (pkg) {
+              const customer = await User.findById(paymentOrder.userId).select('name').lean();
+              const seatsRequested = Math.max(1, Number(yData.seatsBooked) || (Array.isArray(yData.selectedSeats) ? yData.selectedSeats.length : 1));
+              const selectedSeats = Array.isArray(yData.selectedSeats) && yData.selectedSeats.length > 0
+                ? yData.selectedSeats
+                : Array.from({ length: seatsRequested }, (_, idx) => `L${(pkg.bookedSeats || 0) + idx + 1}`);
+              const passengers = Array.isArray(yData.passengers) && yData.passengers.length > 0
+                ? yData.passengers.map((p, idx) => ({
+                    name: p.name || customer?.name || `Pilgrim ${idx + 1}`,
+                    age: Number(p.age) || 28,
+                    gender: ['male', 'female', 'other'].includes(p.gender) ? p.gender : 'male',
+                    idProofType: p.idProofType || 'aadhar',
+                    idProofNumber: p.idProofNumber || 'XXXX-XXXX-0000',
+                    seatNumber: p.seatNumber || selectedSeats[idx] || `S${idx + 1}`
+                  }))
+                : selectedSeats.map((seat, idx) => ({
+                    name: idx === 0 ? (customer?.name || 'Pilgrim') : `Pilgrim ${idx + 1}`,
+                    age: 28,
+                    gender: 'male',
+                    idProofType: 'aadhar',
+                    idProofNumber: 'XXXX-XXXX-0000',
+                    seatNumber: seat
+                  }));
+
+              let payDoc = await Payment.findOne({ gatewayId: paymentId.toString() });
+              if (!payDoc) {
+                payDoc = await Payment.create({
+                  userId: paymentOrder.userId,
+                  amount: Number(paymentOrder.amount || pkg.pricePerPerson * seatsRequested),
+                  method: 'upi',
+                  gateway: 'razorpay',
+                  status: 'captured',
+                  gatewayId: paymentId.toString(),
+                  orderId
+                });
+              }
+
+              const confirmationMode = pkg.confirmationMode === 'manual' ? 'manual' : 'auto';
+              const initialStatus = confirmationMode === 'manual' ? 'pending_approval' : 'confirmed';
+              const boardingOtp = Math.floor(100000 + Math.random() * 900000).toString();
+
+              await YatraBooking.create({
+                packageId: pkg._id,
+                customerId: paymentOrder.userId,
+                passengers,
+                selectedSeats,
+                seatsBooked: seatsRequested,
+                pricePerPerson: pkg.pricePerPerson,
+                totalAmount: Number(paymentOrder.amount || pkg.pricePerPerson * seatsRequested),
+                mealPreference: yData.mealPreference || 'veg',
+                specialRequests: yData.specialRequests,
+                boardingOtp,
+                confirmationMode,
+                cancellationPolicyId: pkg.cancellationPolicyId || 'pol_pilgrim_easy',
+                status: initialStatus,
+                paymentStatus: 'paid',
+                paymentMethod: 'razorpay',
+                razorpayOrderId: orderId,
+                razorpayPaymentId: paymentId.toString(),
+                paymentId: payDoc._id,
+                transactionId: paymentId.toString()
+              });
+
+              await YatraPackage.findByIdAndUpdate(pkg._id, {
+                $inc: {
+                  bookedSeats: seatsRequested,
+                  totalRevenue: Number(paymentOrder.amount || pkg.pricePerPerson * seatsRequested)
+                }
+              });
+            }
+          }
+        }
+
+        paymentOrder.status = 'completed';
         paymentOrder.paymentId = paymentId.toString();
         await paymentOrder.save();
-        return res.json({ status: 'ok', info: 'yatra_or_non_segment_order_marked_paid' });
+        return res.json({ status: 'ok', info: 'yatra_or_non_segment_order_processed' });
       }
 
       // Finalize the booking idempotently

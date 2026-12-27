@@ -10,6 +10,7 @@ const walletController = require('./walletController');
 const refundService = require('../services/refundService');
 const { calculateRefundBreakdown } = require('../utils/cancellationPolicies');
 const { sendNotification } = require('../utils/notifications');
+const { sendYatraStatusEmail } = require('../utils/emailService');
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
@@ -224,6 +225,13 @@ exports.completeYatra = async (req, res) => {
     let totalRevenue = 0;
     bookings.forEach(b => { totalRevenue += b.totalAmount; });
 
+    if (bookings.length > 0) {
+      await YatraBooking.updateMany(
+        { _id: { $in: bookings.map((b) => b._id) } },
+        { $set: { status: 'completed' } }
+      );
+    }
+
     // Platform Commission (10%)
     const commissionRate = 0.10;
     const platformFee = totalRevenue * commissionRate;
@@ -338,6 +346,25 @@ exports.verifyBoarding = async (req, res) => {
 
     if (!booking) {
       return res.status(404).json({ success: false, message: 'No matching pilgrim booking found with provided OTP / PNR.' });
+    }
+
+    if (['cancelled', 'rejected'].includes(booking.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot board a ${booking.status} Yatra booking.`
+      });
+    }
+    if (['pending', 'pending_approval'].includes(booking.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Booking is still awaiting Bus Owner approval and cannot board yet.'
+      });
+    }
+    if (booking.status === 'completed') {
+      return res.status(400).json({
+        success: false,
+        message: 'This Yatra booking is already completed.'
+      });
     }
 
     const verifierId = req.userId || req.user?._id || req.user?.id || null;
@@ -718,6 +745,20 @@ exports.decideBookingApproval = async (req, res) => {
           referenceType: 'system',
           data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: 'confirmed' }
         });
+        const customerUser = await User.findById(booking.customerId).select('name email').lean();
+        if (customerUser?.email) {
+          sendYatraStatusEmail({
+            to: customerUser.email,
+            customerName: customerUser.name || booking.passengers?.[0]?.name || 'Pilgrim',
+            bookingRef: booking.bookingRef || `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+            title: pkg.title,
+            status: 'approved',
+            boardingOtp: booking.boardingOtp,
+            amount: booking.totalAmount,
+            seatsBooked: booking.seatsBooked,
+            startDate: pkg.startDate
+          }).catch(() => {});
+        }
       } catch (notifErr) {
         console.warn('Approval notification warning:', notifErr.message);
       }
@@ -1084,6 +1125,20 @@ exports.bookPackage = async (req, res) => {
           referenceType: 'system',
           data: { bookingId: booking._id.toString(), packageId: pkg._id.toString(), status: initialStatus }
         });
+        const customerUser = await User.findById(customerId).select('name email').lean();
+        if (customerUser?.email) {
+          sendYatraStatusEmail({
+            to: customerUser.email,
+            customerName: customerUser.name || normalizedPassengers?.[0]?.name || 'Pilgrim',
+            bookingRef: booking.bookingRef || `YTR${booking._id.toString().slice(-6).toUpperCase()}`,
+            title: pkg.title,
+            status: initialStatus,
+            boardingOtp,
+            amount: totalAmount,
+            seatsBooked: seatsRequested,
+            startDate: pkg.startDate
+          }).catch(() => {});
+        }
         if (pkg.ownerId) {
           await sendNotification(pkg.ownerId, {
             title: initialStatus === 'pending_approval' ? 'New Yatra Approval Request' : 'New Yatra Booking',
