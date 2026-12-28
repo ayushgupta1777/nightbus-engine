@@ -75,7 +75,8 @@ exports.createPackage = async (req, res) => {
     const {
       busId, title, description, category, highlights,
       startDate, endDate, departurePoint, destinationCity, itinerary,
-      inclusions, exclusions, pricePerPerson, totalSeats,
+      inclusions, exclusions, pricePerPerson, upperPrice, deckFares,
+      layoutPreset, coachType, seatConfiguration, totalSeats,
       contactPhone, images, pickupPoints, dropPoints,
       confirmationMode, cancellationPolicyId
     } = req.body;
@@ -123,6 +124,11 @@ exports.createPackage = async (req, res) => {
       inclusions: inclusions || [],
       exclusions: exclusions || [],
       pricePerPerson,
+      upperPrice: upperPrice !== undefined ? Number(upperPrice) : undefined,
+      deckFares: deckFares || undefined,
+      layoutPreset: layoutPreset || undefined,
+      coachType: coachType || undefined,
+      seatConfiguration: Array.isArray(seatConfiguration) ? seatConfiguration : [],
       totalSeats,
       destinationCity,
       contactPhone,
@@ -1015,7 +1021,13 @@ exports.bookPackage = async (req, res) => {
       }
     }
 
-    const totalAmount = pkg.pricePerPerson * seatsRequested;
+    const customSeatMap = Array.isArray(pkg.seatConfiguration) && pkg.seatConfiguration.length > 0
+      ? new Map(pkg.seatConfiguration.map((s) => [s.seatNumber || s.number, Number(s.price || pkg.pricePerPerson)]))
+      : null;
+    const totalAmount =
+      customSeatMap && selectedSeats.length > 0
+        ? selectedSeats.reduce((sum, code) => sum + (customSeatMap.get(code) ?? (String(code).startsWith('U') && pkg.upperPrice ? Number(pkg.upperPrice) : pkg.pricePerPerson)), 0)
+        : pkg.pricePerPerson * seatsRequested;
     const boardingOtp = Math.floor(100000 + Math.random() * 900000).toString();
     const confirmationMode = pkg.confirmationMode === 'manual' ? 'manual' : 'auto';
     const initialStatus = confirmationMode === 'manual' ? 'pending_approval' : 'confirmed';

@@ -99,6 +99,20 @@ const yatraPackageSchema = new mongoose.Schema({
     required: true,
     min: 0
   },
+  upperPrice: {
+    type: Number,
+    min: 0
+  },
+  deckFares: {
+    lower: Number,
+    upper: Number
+  },
+  layoutPreset: String,
+  coachType: String,
+  seatConfiguration: {
+    type: [mongoose.Schema.Types.Mixed],
+    default: []
+  },
 
   // Seat management
   totalSeats: {
