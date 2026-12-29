@@ -278,7 +278,12 @@ exports.updateBus = async (req, res) => {
     const allowedUpdates = [
       'busName',
       'busType',
+      'layoutPreset',
       'totalSeats',
+      'seatConfiguration',
+      'fare',
+      'lowerFare',
+      'upperFare',
       'amenities',
       'externalPlatforms',
       'bookingSettings',

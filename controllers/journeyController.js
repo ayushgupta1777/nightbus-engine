@@ -231,6 +231,9 @@ async function findDirectJourneys(from, to, dayName, passengers) {
                   busId: route.busId._id,
                   chassisNumber: route.busId.chassisNumber,
                   busType: route.busId.busType || 'Standard',
+                  layoutPreset: route.busId.layoutPreset || '',
+                  totalSeats: route.busId.totalSeats || 40,
+                  seatConfiguration: route.busId.seatConfiguration || [],
                   busNumber: route.busId.busNumber || route.busId.registrationNumber || route.busId.chassisNumber,
                   busName: route.busId.busName || route.busId.ownerId?.ownerSettings?.businessName || 'Night Bus Travels',
                   photos: route.busId.photos || [],
@@ -620,10 +623,37 @@ async function findIntermediateStops(from, to, dayName) {
  */
 function calculateSegmentPrice(route, fromIndex, toIndex) {
   try {
-    const segments = toIndex - fromIndex;
-    const basePrice = route.basePrice || 500;
-    const pricePerSegment = (route.pricePerKm || 2) * 50; // ~50km per segment
-    return basePrice + pricePerSegment * segments;
+    const basePrice = typeof route.basePrice === 'number' && route.basePrice > 0 ? route.basePrice : 500;
+    const fromStopName = route.stops?.[fromIndex]?.name;
+    const toStopName = route.stops?.[toIndex]?.name;
+
+    // 1. Respect explicit customPricing configured in Route Engine
+    if (Array.isArray(route.customPricing) && fromStopName && toStopName) {
+      const exact = route.customPricing.find(
+        (p) =>
+          p.fromStop &&
+          p.toStop &&
+          p.fromStop.toLowerCase() === fromStopName.toLowerCase() &&
+          p.toStop.toLowerCase() === toStopName.toLowerCase()
+      );
+      if (exact && typeof exact.price === 'number' && exact.price > 0) {
+        return exact.price;
+      }
+    }
+
+    // 2. Full route (first stop to last stop) returns the exact owner basePrice (e.g. ₹50 or ₹10)
+    const totalStops = Array.isArray(route.stops) ? route.stops.length : 0;
+    if (totalStops >= 2 && fromIndex === 0 && toIndex === totalStops - 1) {
+      return basePrice;
+    }
+
+    // 3. Partial segment scales proportionally against basePrice instead of inflating above it
+    if (totalStops >= 2 && toIndex > fromIndex) {
+      const ratio = (toIndex - fromIndex) / Math.max(1, totalStops - 1);
+      return Math.max(1, Math.round(basePrice * ratio));
+    }
+
+    return basePrice;
   } catch (error) {
     return route.basePrice || 500;
   }
