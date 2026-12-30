@@ -833,30 +833,42 @@ exports.getBookedSeats = async (req, res) => {
       });
     }
 
-    // Find all segments (bookings) for this route and date
-    const segments = await Segment.find({
+    const startOfDay = new Date(travelDate);
+    startOfDay.setHours(0, 0, 0, 0);
+    const endOfDay = new Date(travelDate);
+    endOfDay.setHours(23, 59, 59, 999);
+
+    const segQuery = {
       routeId,
       busId,
-      travelDate: new Date(travelDate),
-      roundStartTime,
+      travelDate: { $gte: startOfDay, $lte: endOfDay },
       status: { $in: ['confirmed', 'boarded', 'requested'] } // Include requested for pending confirmations
-    }).select('seatNumber');
+    };
+    if (roundStartTime) {
+      segQuery.roundStartTime = roundStartTime;
+    }
 
-    // Extract seat numbers (parse if they're labels like "1A")
+    // Find all segments (bookings) for this route and date
+    const segments = await Segment.find(segQuery).select('seatNumber');
+
+    const seatLabels = segments.map(seg => String(seg.seatNumber || '')).filter(Boolean);
+
+    // Extract legacy numeric seat numbers if applicable, alongside exact seat labels
     const bookedSeatNumbers = segments.map(seg => {
       const seatNum = seg.seatNumber;
-      // If seat is like "1A", convert to number (row * 4 + col)
       if (typeof seatNum === 'string' && seatNum.match(/^\d+[A-D]$/)) {
         const row = parseInt(seatNum.match(/^\d+/)[0]);
-        const col = seatNum.charCodeAt(seatNum.length - 1) - 65; // A=0, B=1, C=2, D=3
+        const col = seatNum.charCodeAt(seatNum.length - 1) - 65;
         return (row - 1) * 4 + col + 1;
       }
-      return parseInt(seatNum);
-    }).filter(num => !isNaN(num));
+      const n = parseInt(seatNum);
+      return isNaN(n) ? seatNum : n;
+    }).filter(Boolean);
 
     res.json({
       success: true,
-      bookedSeats: bookedSeatNumbers
+      bookedSeats: bookedSeatNumbers,
+      seatLabels
     });
 
   } catch (error) {

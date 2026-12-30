@@ -91,14 +91,18 @@ exports.createBus = async (req, res) => {
     if (!finalInsurance) {
       return res.status(400).json({ success: false, message: 'Insurance policy number is mandatory' });
     }
-    if (crewRoster) {
-      if (!crewRoster.captainName?.trim() || !crewRoster.conductorName?.trim()) {
-        return res.status(400).json({
-          success: false,
-          message: 'Minimum 2 crew members are compulsory: 1 Captain (Driver) and 1 Conductor (Ticket & OTP Authority).'
-        });
-      }
-    }
+
+    // Crew assignment (Captain, Conductor, Cleaner) is optional at bus registration and can be added later
+    const sanitizedCrewRoster = {
+      captainName: (crewRoster?.captainName || '').trim(),
+      captainPhone: (crewRoster?.captainPhone || '').trim(),
+      conductorName: (crewRoster?.conductorName || '').trim(),
+      conductorPhone: (crewRoster?.conductorPhone || '').trim(),
+      cleanerName: (crewRoster?.cleanerName || '').trim(),
+      cleanerPhone: (crewRoster?.cleanerPhone || '').trim(),
+      authorityHolder: crewRoster?.authorityHolder === 'driver_emergency' ? 'driver_emergency' : 'conductor',
+      authorityReason: crewRoster?.authorityReason || 'Primary Conductor Authority',
+    };
 
     const now = new Date();
     const nextYear = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
@@ -119,6 +123,7 @@ exports.createBus = async (req, res) => {
       permitExpiryDate: permitExpiryDate || nextYear,
       fitnessNumber: (fitnessNumber || 'PENDING-FITNESS').trim(),
       documents: docs,
+      crewRoster: sanitizedCrewRoster,
       verificationStatus: 'pending_approval',
       verificationSlaHours: 48,
       verificationSubmittedAt: now,
@@ -290,6 +295,7 @@ exports.updateBus = async (req, res) => {
       'isActive',
       'status',
       'homeDepot',
+      'crewRoster',
       'insurancePolicyNumber',
       'permitNumber',
       'fitnessNumber',
